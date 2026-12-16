@@ -97,24 +97,28 @@ def mapa_videos():
     return RU.indice_videos()
 
 
+def carga_detectores():
+    """Reutilizables durante una sesión, incluida la redetección en precisión completa."""
+    from ultralytics import YOLO
+    dispositivo = RU.dispositivo()
+    pesos = RU.pesos_yolo()
+    yolo = YOLO(pesos).to(dispositivo)
+    if DOS_YOLO and dispositivo == "cuda":
+        return yolo, YOLO(pesos).to(dispositivo)
+    return yolo, yolo
+
+
 def fase1(clips, videos=None):
     """QUE HACE: detecta, elige la pareja y redetecta, y guarda las cajas en un NPZ por clip.
 
     `videos` es un dict clip -> ruta para el caso de Colab, donde el mp4 lo acaba de bajar
     `lotes.py` y no esta en ningun arbol que recorrer. Sin el, se busca con `rutas.video()`.
     """
-    from ultralytics import YOLO
     import extrae_pareja as EP
-    import torch
     """Sin `_hilos_torch` aqui (14/10): en la etapa 1 torch apenas hace cuentas en CPU (el recorte es de
     cv2 y el NMS va en la GPU), y en la prueba C la etapa 1 con 2 hilos fue 201 s contra 139 de B. O9
     es para el preproceso de Sapiens, en `fase2`."""
-    yolo = YOLO(RU.pesos_yolo())
-    yolo.to("cuda")
-    yolo_redet = yolo
-    if DOS_YOLO:
-        yolo_redet = YOLO(RU.pesos_yolo())
-        yolo_redet.to("cuda")
+    yolo, yolo_redet = carga_detectores()
     videos = videos or {}
     PRUEBAS.mkdir(parents=True, exist_ok=True)
     for cid in clips:
@@ -163,11 +167,14 @@ class LectorHilo:
         self.th.start()
 
     def _lee(self):
-        while not self.parar.is_set():
-            ok, im = self.cap.read()
-            self.cola.put((ok, im))
-            if not ok:
-                return
+        try:
+            while not self.parar.is_set():
+                ok, im = self.cap.read()
+                self.cola.put((ok, im))
+                if not ok:
+                    return
+        except Exception as exc:
+            self.cola.put((False, exc))
 
     def get(self, p):
         return self.props[p] if p in self.props else self.cap.get(p)
@@ -178,6 +185,8 @@ class LectorHilo:
         ok, im = self.cola.get()
         if not ok:
             self.fin = True
+            if isinstance(im, Exception):
+                raise im
         return ok, im
 
     def release(self):
@@ -230,6 +239,9 @@ def _fase1_cap(cid, ruta, cap, yolo, EP, yolo_redet):
     else:
         ex = {}
         cajas, cuadros, W, H, T, frames = EP.detecta_clip(yolo, cap, cv2, extra=ex)
+        declarados = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        if T and np.isfinite(declarados) and T < round(declarados):
+            raise OSError(f"Vídeo truncado, se leyeron {T} de {round(declarados)} cuadros")
         if not T:
             """UN VIDEO DE 0 CUADROS ES UN VIDEO ROTO, no un clip vacio (2026-10-09). Escribir su
             `revision_` lo daba por hecho y nadie lo volvia a bajar. Sin `det_` ni `revision_`,
@@ -253,7 +265,10 @@ def _fase1_cap(cid, ruta, cap, yolo, EP, yolo_redet):
     gris = [cv2.cvtColor(cv2.resize(f, (160, 90)), cv2.COLOR_BGR2GRAY).astype("float32")
             for f in frames]
     r = EP.procesa(cajas, cuadros, W, H, T, yolo=yolo_redet or yolo, frames=frames, gris=gris)
+    from luces_v2.video import mascara_cortes
+    cortes = mascara_cortes(ruta, T, frames)
     _savez_atomico(PRUEBAS / ("revision_%s.npz" % cid),
+                        cajas=cajas, cuadros=cuadros, cortes=cortes,
                         B=r["B"], Be=r["Be"], pres=r["pres"], tipo=r["tipo"], mask=r["mask"],
                         W=W, H=H, T=T, motivo=r["motivo"], video=ruta,
                         tramos=np.array(r["tramos"], dtype="int32").reshape(-1, 2),
@@ -485,6 +500,7 @@ def _poses_tuberia(proc, mod, torch, video, B, pres, mask, W, H, T, guarda_frame
     936 px en puntos usables, 0 clips de 20 identicos (14/10). Por eso no se puede partir el cuadro."""
 
     def lector(ex):
+        cap = None
         try:
             cap = cv2.VideoCapture(video)
             for k in range(T):
@@ -492,7 +508,7 @@ def _poses_tuberia(proc, mod, torch, video, B, pres, mask, W, H, T, guarda_frame
                     break
                 ok, im = cap.read()
                 if not ok:
-                    break
+                    raise OSError(f"Vídeo interrumpido en el cuadro {k} de {T}")
                 if guarda_frames:
                     frames.append(im)
                 if not mask[k]:
@@ -512,10 +528,11 @@ def _poses_tuberia(proc, mod, torch, video, B, pres, mask, W, H, T, guarda_frame
                     lados.append(lado)
                 if cajas:
                     pon((k, lados, cajas, ex.submit(prepara_cuadro, rgb, cajas)))
-            cap.release()
         except BaseException as e:
             error.append(e)
         finally:
+            if cap is not None:
+                cap.release()
             pon(FIN)
 
     with ThreadPoolExecutor(HILOS_PREPROC) as ex:
@@ -536,6 +553,13 @@ def _poses_tuberia(proc, mod, torch, video, B, pres, mask, W, H, T, guarda_frame
     return KP, SC, frames
 
 
+def _entradas_pose(e):
+    if RU.dispositivo() == "cpu":
+        return e
+    return {q: (v.to("cuda").half() if v.is_floating_point() else v.to("cuda"))
+            for q, v in e.items()}
+
+
 def _consume_tuberia(cola, FIN, proc, mod, torch, KP, SC):
     """El hilo principal de `_poses_tuberia`: la pasada y el postproceso, cuadro a cuadro y en orden."""
     while True:
@@ -545,9 +569,7 @@ def _consume_tuberia(cola, FIN, proc, mod, torch, KP, SC):
         k, lados, cajas, fut = it
         e = fut.result()
         with torch.inference_mode():
-            e = {q: (v.to("cuda").half() if v.is_floating_point() else v.to("cuda"))
-                 for q, v in e.items()}
-            o = mod(**e)
+            o = mod(**_entradas_pose(e))
             r = proc.post_process_pose_estimation(o, boxes=cajas, threshold=None)
         for j, lado in enumerate(lados):
             rr = r[j][0] if isinstance(r[j], list) else r[j]
@@ -586,11 +608,9 @@ def poses_del_clip(proc, mod, torch, video, B, pres, mask, W, H, T, lote=None,
         if not pend_img:
             return
         with torch.inference_mode():
-            e = (proc(images=pend_img, boxes=pend_caja, return_tensors="pt", device="cuda")
+            e = (proc(images=pend_img, boxes=pend_caja, return_tensors="pt", device=RU.dispositivo())
                  if PREPROC_GPU else proc(images=pend_img, boxes=pend_caja, return_tensors="pt"))
-            e = {q: (v.to("cuda").half() if v.is_floating_point() else v.to("cuda"))
-                 for q, v in e.items()}
-            o = mod(**e)
+            o = mod(**_entradas_pose(e))
             r = proc.post_process_pose_estimation(o, boxes=pend_caja, threshold=None)
         for j, (k, lado) in enumerate(pend_dest):
             rr = r[j][0] if isinstance(r[j], list) else r[j]
@@ -606,7 +626,8 @@ def poses_del_clip(proc, mod, torch, video, B, pres, mask, W, H, T, lote=None,
     for k in range(T):
         ok, im = cap.read()
         if not ok:
-            break
+            cap.release()
+            raise OSError(f"Vídeo interrumpido en el cuadro {k} de {T}")
         if guarda_frames:
             frames.append(im)
         """LOS FOTOGRAMAS SOLO SE GUARDAN SI ALGUIEN LOS VA A PINTAR.
@@ -698,7 +719,18 @@ def recorta_por_poses(pres, mask):
     return nueva, int(mask.sum()) - int(nueva.sum())
 
 
-def inventa_poses(KP, SC, pres, mask, T):
+def _anclas_por_plano(pres, mask, cortes):
+    """Solo observaciones del mismo tramo útil y de la misma cámara."""
+    from scouting_v2 import tramos
+
+    for tramo in tramos(mask, cortes):
+        for lado in (0, 1):
+            anclas = np.flatnonzero(pres[tramo, lado]) + tramo.start
+            if len(anclas):
+                yield lado, tramo, anclas
+
+
+def inventa_poses(KP, SC, pres, mask, T, cortes=None):
     """QUE HACE: rellena las poses que faltan, y deja dicho como se ha rellenado cada una.
 
     DOS CASOS, y no son lo mismo:
@@ -726,26 +758,20 @@ def inventa_poses(KP, SC, pres, mask, T):
     distinto una pose interpolada de 1 cuadro y una de 66, y para eso necesita el numero, no un
     booleano que ya escogio alguien por el.
     """
-    origen = np.where(pres, 0, -1).astype("int8")
+    origen = np.where(pres & mask[:, None], 0, -1).astype("int8")
     hueco = np.zeros_like(origen, dtype="int16")
-    for lado in (0, 1):
-        hay = np.nonzero(pres[:, lado] & mask)[0]
-        if not len(hay):
-            continue
-        for k in range(T):
-            if pres[k, lado] or not mask[k]:
-                continue
-            ant = hay[hay < k]
-            pos = hay[hay > k]
-            if len(ant) and len(pos):
-                a, b = int(ant[-1]), int(pos[0])
+    for lado, tramo, hay in _anclas_por_plano(pres, mask, cortes):
+        for k in np.flatnonzero(~pres[tramo, lado]) + tramo.start:
+            i = np.searchsorted(hay, k)
+            if 0 < i < len(hay):
+                a, b = hay[i - 1], hay[i]
                 t = (k - a) / float(b - a)
                 KP[k, lado] = (1 - t) * KP[a, lado] + t * KP[b, lado]
                 SC[k, lado] = np.minimum(SC[a, lado], SC[b, lado])
                 origen[k, lado] = 1
                 hueco[k, lado] = b - a - 1
             else:
-                anc = int(ant[-1]) if len(ant) else int(pos[0])
+                anc = hay[0] if i == 0 else hay[-1]
                 KP[k, lado] = KP[anc, lado]
                 SC[k, lado] = SC[anc, lado]
                 origen[k, lado] = 2
@@ -753,7 +779,7 @@ def inventa_poses(KP, SC, pres, mask, T):
     return KP, SC, origen, hueco
 
 
-def valida_inventadas(KP, SC, pres, mask, T, paso=7):
+def valida_inventadas(KP, SC, pres, mask, T, paso=7, cortes=None):
     """QUE HACE: mide el error de inventar una pose, ESCONDIENDO poses que si se conocen.
 
     Es la unica forma de poner un numero a una pose inventada: se tapa un cuadro cuya pose esta
@@ -765,8 +791,7 @@ def valida_inventadas(KP, SC, pres, mask, T, paso=7):
     asi que promediarlos taparia el error de lo que si importa.
     """
     errs, errs_rel = [], []
-    for lado in (0, 1):
-        hay = np.nonzero(pres[:, lado] & mask)[0]
+    for lado, _, hay in _anclas_por_plano(pres, mask, cortes):
         for i in range(1, len(hay) - 1, paso):
             a, k, b = int(hay[i - 1]), int(hay[i]), int(hay[i + 1])
             if b - a < 2:
@@ -792,6 +817,21 @@ def valida_inventadas(KP, SC, pres, mask, T, paso=7):
             "rel_p90": float(np.percentile(errs_rel, 90)) if errs_rel else float("nan")}
 
 
+def carga_pose():
+    import torch
+    from transformers import Sapiens2ForPoseEstimation, Sapiens2ImageProcessor
+    dispositivo = RU.dispositivo()
+    _hilos_torch(torch)
+    snap = RU.hf_modelo("sapiens2-pose-0.4b")
+    proc = Sapiens2ImageProcessor.from_pretrained(str(snap))
+    proc.size = RES_POSE
+    dtype = torch.float16 if dispositivo == "cuda" else torch.float32
+    mod = Sapiens2ForPoseEstimation.from_pretrained(str(snap), dtype=dtype).to(dispositivo).eval()
+    if POSE_GRAFO and dispositivo == "cuda":
+        mod = _GrafoPose(mod, torch)
+    return proc, mod
+
+
 def fase2(clips, video=True):
     """QUE HACE: pose, invencion de las que faltan, validacion escondiendo, y el video.
 
@@ -805,15 +845,9 @@ def fase2(clips, video=True):
     unica forma de no escribirlo era no llamar a la funcion.
     """
     import torch
-    from transformers import Sapiens2ForPoseEstimation, Sapiens2ImageProcessor
-    _hilos_torch(torch)
-    snap = RU.hf_modelo("sapiens2-pose-0.4b")
-    proc = Sapiens2ImageProcessor.from_pretrained(str(snap))
-    proc.size = RES_POSE
-    mod = Sapiens2ForPoseEstimation.from_pretrained(str(snap), dtype=torch.float16).to("cuda").eval()
-    if POSE_GRAFO:
-        mod = _GrafoPose(mod, torch)
-    SALIDA.mkdir(parents=True, exist_ok=True)
+    proc, mod = carga_pose()
+    if video:
+        SALIDA.mkdir(parents=True, exist_ok=True)
     for cid in clips:
         try:
             _fase2_uno(cid, proc, mod, torch, video)
@@ -827,19 +861,25 @@ def fase2(clips, video=True):
                   flush=True)
 
 
-def _fase2_uno(cid, proc, mod, torch, video):
-    z = np.load(PRUEBAS / ("revision_%s.npz" % cid), allow_pickle=True)
-    B, pres, tipo, mask = z["B"], z["pres"], z["tipo"], z["mask"]
-    Be = z["Be"] if "Be" in z.files else B
-    W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
-    fps_clip = float(z["fps"]) if "fps" in z.files else 0.0
-    motivo, ruta_video = str(z["motivo"]), str(z["video"])
+def _fase2_uno(cid, proc, mod, torch, video, ruta_video=None):
+    with np.load(PRUEBAS / ("revision_%s.npz" % cid), allow_pickle=True) as z:
+        B, pres, tipo, mask = z["B"], z["pres"], z["tipo"], z["mask"]
+        Be = z["Be"] if "Be" in z.files else B
+        W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
+        cortes = z["cortes"] if "cortes" in z else None
+        fps_clip = float(z["fps"]) if "fps" in z.files else 0.0
+        motivo = str(z["motivo"])
+        ruta_video = ruta_video or str(z["video"])
+        ambos = z["ambos"] if "ambos" in z.files else np.float64(float("nan"))
+    if cortes is None:
+        from luces_v2.video import mascara_cortes
+        cortes = mascara_cortes(ruta_video, T)
     KP, SC, frames = poses_del_clip(proc, mod, torch, ruta_video, B, pres, mask, W, H, T,
                                     guarda_frames=video)
     nvac = tira_poses_vacias(KP, SC, pres, mask, T)
     mask, nrec2 = recorta_por_poses(pres, mask)
-    val = valida_inventadas(KP, SC, pres, mask, T)
-    KP, SC, origen, hueco = inventa_poses(KP, SC, pres, mask, T)
+    val = valida_inventadas(KP, SC, pres, mask, T, cortes=cortes)
+    KP, SC, origen, hueco = inventa_poses(KP, SC, pres, mask, T, cortes=cortes)
     ninv = int(((origen == 1) | (origen == 2)).sum())
     dobles = int(((origen[mask] >= 0).sum(axis=1) == 2).sum())
     util = int(mask.sum())
@@ -850,12 +890,11 @@ def _fase2_uno(cid, proc, mod, torch, video):
     que `origen` y `tipo`: el dato lleva escrito como se obtuvo."""
     _savez_atomico(PRUEBAS / ("poses_%s.npz" % cid),
                         KP=KP, SC=SC, origen=origen, hueco=hueco,
-                        B=B, Be=Be, pres=pres, mask=mask,
+                        B=B, Be=Be, pres=pres, mask=mask, cortes=cortes,
                         W=W, H=H, T=T, motivo=motivo, video=ruta_video,
                         filtro_vacias=np.array(nvac, dtype="int32"),
                         puntos_min=np.array(PUNTOS_MIN, dtype="int32"),
-                        fps=np.float64(fps_clip), ambos=z["ambos"] if "ambos" in z.files
-                        else np.float64(float("nan")))
+                        fps=np.float64(fps_clip), ambos=ambos, tipo=tipo)
     print("%-34s con LAS DOS poses %4d de %4d utilizables (%.1f %%), inventadas %d, "
           "poses vacias tiradas %d, recortados por pose %d" % (
               cid[:34], dobles, util, 100.0 * dobles / max(util, 1), ninv, nvac, nrec2))

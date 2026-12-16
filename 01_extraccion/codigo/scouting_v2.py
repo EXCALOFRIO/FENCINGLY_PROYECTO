@@ -49,6 +49,9 @@ DESV_MAX_M = 0.6
 movimiento: en 0,15 s ni una flecha (~5-6 m/s) recorre eso respecto a su propia mediana."""
 V_MAX = 8.0
 """m/s entre dos cuadros medidos seguidos. La flecha llega a ~5-6 m/s; por encima de 8 es un salto."""
+VELOCIDAD_SIMULTANEA = os.environ.get("FENCINGLY_SCOUT_VELOCIDAD") == "simultanea"
+"""La campaña usa simultanea para evaluar todos los saltos con las posiciones de partida.
+El director histórico conserva el orden original para reproducir sus informes."""
 CRUCE_M = 0.5
 """El de la derecha mas de medio metro a la izquierda del de la izquierda: identidad o homografia mal."""
 HUECO_MAX_S = 0.5
@@ -61,34 +64,52 @@ ESTADO_NADA, ESTADO_MEDIDO, ESTADO_INTERP = -1, 0, 1
 MOTIVOS = ("sin_h", "sin_pies", "fuera", "salto", "velocidad", "cruce")
 
 
+def homografias_validas(H, conf, min_conf):
+    """Una confianza alta requiere también una homografía finita e invertible."""
+    H = np.asarray(H, np.float64)
+    validas = np.isfinite(H).all(axis=(1, 2)) & np.isfinite(conf) & (conf >= min_conf)
+    validas[validas] = np.linalg.matrix_rank(H[validas]) == 3
+    return validas
+
+
 def _proyecta(H, conf, pies, min_conf):
     """QUE DEVUELVE: xy (T, 2, 2) en metros y motivo (T, 2) de cada hueco (indice en MOTIVOS, -1 si hay)."""
     import pista_lineas as PL
     T = len(H)
     xy = np.full((T, 2, 2), np.nan, np.float64)
-    mot = np.full((T, 2), -1, np.int8)
-    hok = np.isfinite(H.reshape(T, -1)).all(1) & (conf >= min_conf)
-    for t in range(T):
-        for s in (0, 1):
-            if not hok[t]:
-                mot[t, s] = 0
-            elif not np.isfinite(pies[t, s]).all():
-                mot[t, s] = 1
-            else:
-                xy[t, s] = PL.to_m(H[t], pies[t, s][None])[0]
+    mot = np.full((T, 2), MOTIVOS.index("sin_h"), np.int8)
+    H = np.asarray(H, np.float64)
+    hok = homografias_validas(H, conf, min_conf)
+
+    # perspectiveTransform devuelve (0, 0) si |w| <= FLT_EPSILON. Comprobar el
+    # denominador con los mismos puntos float32 que to_m: el centro real sí es válido.
+    with np.errstate(invalid="ignore", over="ignore"):
+        p = np.asarray(pies, np.float32)
+        w = H[:, 2, 0, None] * p[..., 0] + H[:, 2, 1, None] * p[..., 1] + H[:, 2, 2, None]
+    tiene_pie = np.isfinite(p).all(axis=2)
+    mot[hok[:, None] & ~tiene_pie] = MOTIVOS.index("sin_pies")
+    ok = hok[:, None] & tiene_pie & np.isfinite(w) & (np.abs(w) > np.finfo(np.float32).eps)
+    for t in np.flatnonzero(ok.any(axis=1)):
+        xy[t] = PL.to_m(H[t], p[t])
+    ok &= np.isfinite(xy).all(axis=2)
+    xy[~ok] = np.nan
+    mot[ok] = -1
     return xy, mot
 
 
 def _mediana_movil(x, w):
-    """Mediana de los valores finitos en una ventana centrada de `w` cuadros (None donde hay menos de 3)."""
-    T = len(x)
-    out = np.full(T, np.nan)
-    h = w // 2
-    for t in range(T):
-        v = x[max(0, t - h):t + h + 1]
-        v = v[np.isfinite(v)]
-        if len(v) >= 3:
-            out[t] = np.median(v)
+    """Mediana finita de cada ventana centrada, NaN donde hay menos de 3 datos."""
+    out = np.full(len(x), np.nan)
+    if len(x) < 3:
+        return out
+    h = min(w // 2, len(x))
+    x = np.where(np.isfinite(x), x, np.nan)
+    v = np.lib.stride_tricks.sliding_window_view(np.pad(x, h, constant_values=np.nan), 2 * h + 1)
+    # Ordenar las ventanas de una vez. Los NaN quedan al final, incluidos los del borde.
+    n = np.isfinite(v).sum(axis=1)
+    i = np.flatnonzero(n >= 3)
+    s = np.sort(v, axis=1)
+    out[i] = (s[i, (n[i] - 1) // 2] + s[i, n[i] // 2]) * 0.5
     return out
 
 
@@ -112,11 +133,17 @@ def _limpia(xy, mot, fps):
             malos = np.flatnonzero(v > V_MAX)
             if not len(malos):
                 break
-            med = _mediana_movil(xy[:, s, 0], w)
+            # Dos velocidades excesivas pueden compartir un único punto malo. En la versión
+            # histórica, si se borra al llegar a él, al salir de él se compara NaN con db y
+            # también se borra el siguiente. La copia aísla las decisiones de esta pasada.
+            x = xy[:, s, 0]
+            if VELOCIDAD_SIMULTANEA:
+                x = x.copy()
+            med = _mediana_movil(x, w)
             for m in malos:
                 a, b = idx[m], idx[m + 1]
-                da = abs(xy[a, s, 0] - med[a]) if np.isfinite(med[a]) else 0.0
-                db = abs(xy[b, s, 0] - med[b]) if np.isfinite(med[b]) else 0.0
+                da = abs(x[a] - med[a]) if np.isfinite(med[a]) else 0.0
+                db = abs(x[b] - med[b]) if np.isfinite(med[b]) else 0.0
                 q = a if da > db else b
                 mot[q, s] = MOTIVOS.index("velocidad")
                 xy[q, s] = np.nan
@@ -127,7 +154,7 @@ def _limpia(xy, mot, fps):
     return xy, mot
 
 
-def _rellena(xy, util, fps):
+def _rellena(xy, util, fps, cortes=None):
     """Interpola los huecos de hasta `HUECO_MAX_S` entre dos cuadros medidos, solo en cuadros utiles."""
     estado = np.where(np.isfinite(xy[..., 0]), ESTADO_MEDIDO, ESTADO_NADA).astype(np.int8)
     hmax = int(round(HUECO_MAX_S * fps))
@@ -135,6 +162,8 @@ def _rellena(xy, util, fps):
     for s in (0, 1):
         idx = np.flatnonzero(estado[:, s] == ESTADO_MEDIDO)
         for a, b in zip(idx[:-1], idx[1:]):
+            if cortes is not None and cortes[a + 1:b + 1].any():
+                continue
             if 1 < b - a <= hmax + 1 and util[a:b + 1].all():
                 f = (np.arange(a + 1, b) - a) / (b - a)
                 out[a + 1:b, s] = xy[a, s] + f[:, None] * (xy[b, s] - xy[a, s])
@@ -166,32 +195,72 @@ def _suaviza(x, fps):
     return out
 
 
+def tramos(util, cortes):
+    """Bloques contiguos con pareja y cámara compatibles."""
+    if not len(util):
+        return
+    inicio = util & ~np.r_[False, util[:-1]]
+    fin = util & ~np.r_[util[1:], False]
+    if cortes is not None:
+        inicio |= util & cortes
+        fin[:-1] |= util[:-1] & cortes[1:]
+    for a, b in zip(np.flatnonzero(inicio), np.flatnonzero(fin)):
+        yield slice(a, b + 1)
+
+
+def rellenos_sin_anclas(origen, util, cortes):
+    """Descarta poses antiguas que usaron anclas de otro plano o tramo de seguimiento."""
+    observado = np.isin(origen, (0, 3))
+    sin_anclas = np.isin(origen, (1, 2))
+    for tramo in tramos(util, cortes):
+        antes = np.logical_or.accumulate(observado[tramo], axis=0)
+        despues = np.logical_or.accumulate(observado[tramo][::-1], axis=0)[::-1]
+        interpolado = origen[tramo] == 1
+        sin_anclas[tramo] &= ~np.where(interpolado, antes & despues, antes | despues)
+    return sin_anclas
+
+
+def mediciones(H, conf, pies, min_conf, fps, util, cortes):
+    xy, mot = _proyecta(H, conf, pies, min_conf)
+    xy[~util] = np.nan
+    for tramo in tramos(util, cortes):
+        xy[tramo], mot[tramo] = _limpia(xy[tramo], mot[tramo], fps)
+    return xy, mot
+
+
 def posiciones(clip, trabajo=None):
     """QUE DEVUELVE: dict con la serie del clip, o None si no hay `pista_h_` (o no hay `poses_`)."""
     T_ = pathlib_(trabajo)
     ph, pp = T_ / ("pista_h_%s.npz" % clip), T_ / ("poses_%s.npz" % clip)
     if not (ph.is_file() and pp.is_file()):
         return None
-    with np.load(ph, allow_pickle=True) as z:
+    with np.load(ph, allow_pickle=False) as z:
         H, conf, pies = z["H"].astype(np.float64), z["conf"].astype(np.float64), z["pies"].astype(np.float64)
-        fps, tf, min_conf = float(z["fps"]) or 30.0, int(z["cuadro_tocado"]), float(z["min_conf"])
-    with np.load(pp, allow_pickle=True) as z:
+        if "apoyo_medido" in z:
+            pies[~z["apoyo_medido"].astype(bool)] = np.nan
+        cortes = z["cortes"].astype(bool) if "cortes" in z else None
+        fps, tf, min_conf = float(z["fps"]), int(z["cuadro_tocado"]), float(z["min_conf"])
+        if not np.isfinite(fps) or fps <= 0:
+            fps = 30.0
+    with np.load(pp, allow_pickle=False) as z:
         mask = z["mask"].astype(bool)
+        if "origen" in z:
+            # Las cachés anteriores a apoyo_medido también indican las poses inventadas.
+            medido = np.isin(z["origen"][:len(pies)], (0, 3))
+            pies[:len(medido)][~medido] = np.nan
     T = len(H)
     util = np.zeros(T, bool)
     util[:min(T, len(mask))] = mask[:T]
-    xy, mot = _proyecta(H, conf, pies, min_conf)
-    xy[~util] = np.nan
-    xy, mot = _limpia(xy, mot, fps)
-    xy, estado = _rellena(xy, util, fps)
+    xy, mot = mediciones(H, conf, pies, min_conf, fps, util, cortes)
+    xy, estado = _rellena(xy, util, fps, cortes)
     mot[estado >= 0] = -1
-    xs = np.stack([_suaviza(xy[:, s, 0], fps) for s in (0, 1)], 1)
+    xs = np.full((T, 2), np.nan)
     vel = np.full_like(xs, np.nan)
     for s in (0, 1):
-        ok = np.isfinite(xs[:, s])
-        if ok.sum() >= 3:
-            g = np.gradient(np.where(ok, xs[:, s], np.nan)) * fps
-            vel[:, s] = np.where(ok, g, np.nan)
+        for tramo in tramos(estado[:, s] >= 0, cortes):
+            xs[tramo, s] = _suaviza(xy[tramo, s, 0], fps)
+            if tramo.stop - tramo.start >= 3:
+                vel[tramo, s] = np.gradient(xs[tramo, s]) * fps
     return {"clip": clip, "x": xy[..., 0].astype(np.float32), "y": xy[..., 1].astype(np.float32),
             "x_suave": xs.astype(np.float32), "vel": vel.astype(np.float32), "estado": estado,
             "motivo": mot, "conf_h": conf.astype(np.float32), "util": util, "fps": fps,
@@ -236,6 +305,7 @@ def resumen(d):
     x = d["x"]
     ok = e >= 0
     r = {"clip": d["clip"], "T": len(x), "n_utiles": nu,
+         "n_ambos_medidos": int(((e == ESTADO_MEDIDO).all(1) & u).sum()),
          "frac_ambos": round(float(ambos[u].mean()), 4) if nu else None,
          "frac_alguno": round(float((ok[:, 0] | ok[:, 1])[u].mean()), 4) if nu else None,
          "frac_interp": round(float((e == ESTADO_INTERP)[u].mean()), 4) if nu else None}

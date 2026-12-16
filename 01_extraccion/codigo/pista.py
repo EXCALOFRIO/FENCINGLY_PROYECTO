@@ -127,6 +127,8 @@ import os
 import pathlib
 import pickle
 import sys
+import warnings
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -144,6 +146,10 @@ devuelto `sin pickle de detecciones` en todos los clips -- un fallo blando, que 
 ordenada y no escribe nada. Las dos puntas leen y escriben ahora la MISMA raiz, `rutas.TRABAJO`."""
 
 SCRATCH = RU.SCRATCH
+PISTA_REVISION = os.environ.get("FENCINGLY_PISTA_REVISION") == "1"
+"""FENCINGLY_PISTA_REVISION=1 reutiliza en analiza las cajas y la mascara de la etapa 1.
+En ANALISIS_SCOUTING_Y_VENTANA_2026-10-14 hubo redetecciones en 1.159 de 4.261 clips.
+Falta medir el efecto sobre posiciones y eventos."""
 
 FIE_ANCHO = (1.50, 1.50)
 """Ancho de la pista segun t.18.1, y HAY DOS EDICIONES DEL REGLAMENTO EN DISCO QUE NO DICEN LO MISMO.
@@ -271,20 +277,92 @@ def video_clip(clip):
     return RU.video(clip)
 
 
-def pareja(clip: str, frames=None):
-    """QUE HACE: los dos tiradores desde el pickle de detecciones ya cacheado, sin volver a pasar
-    YOLO.
-
-    `frames` hace falta para que la eleccion sea la MISMA que la de la etapa 1 cuando la puerta de
-    piernas esta encendida (`pareja_v2.PIERNA_K`), porque esa puerta mira pixeles. Sin ellos, aqui
-    saldria la pareja de antes de la puerta y las poses de la etapa 4 serian de otra gente."""
+def _detecciones(clip):
+    """Todas las cajas del cuadro son necesarias para enmascarar a las personas al estimar el suelo."""
+    # La campaña portable persiste las detecciones en la revisión. El pickle es solo
+    # un temporal de la primera etapa y ya no existe si se reanuda en otra máquina.
+    rev = SCRATCH_VIEJO / ("revision_%s.npz" % clip)
+    if rev.is_file():
+        try:
+            with np.load(rev, allow_pickle=False) as z:
+                if {"cajas", "cuadros"}.issubset(z.files):
+                    cajas, cuadros = z["cajas"].reshape(-1, 4), z["cuadros"]
+                    if len(cajas) != len(cuadros):
+                        raise ValueError("cajas y cuadros de longitud distinta")
+                    return {"cajas": cajas, "cuadros": cuadros,
+                            "W": int(z["W"]), "H": int(z["H"]), "T": int(z["T"])}
+        except (OSError, ValueError, EOFError, KeyError, BadZipFile):
+            pass  # Los formatos antiguos pueden recuperar las detecciones de det_.
     pk = SCRATCH_VIEJO / ("det_%s.pkl" % clip)
     if not pk.exists():
         return None
     with open(pk, "rb") as fh:
         cajas, cuadros, W, H, T = pickle.load(fh)
-    r = EP.procesa(cajas, cuadros, W, H, T, frames=frames)
-    r["cajas"], r["cuadros"], r["W"], r["H"], r["T"] = cajas, cuadros, W, H, T
+    return {"cajas": cajas, "cuadros": cuadros, "W": W, "H": H, "T": T}
+
+
+def pareja(clip: str, frames=None):
+    """Los dos tiradores desde las detecciones ya cacheadas, sin volver a pasar YOLO.
+
+    `frames` hace falta para la puerta de piernas (`pareja_v2.PIERNA_K`), que mira pixeles.
+    """
+    det = _detecciones(clip)
+    if det is None:
+        return None
+    r = EP.procesa(**det, frames=frames)
+    r.update(det)
+    return r
+
+
+def _pareja_guardada(clip):
+    """Para analiza: reutiliza las cajas redetectadas y la mascara de planos y fundidos de fase1.
+
+    El informe completo de seleccion solo lo produce pareja(). Una revision ausente o incompatible
+    deja paso a esa ruta habitual. Las poses de fase2 copian B de la revision aunque descarten poses.
+    """
+    ruta = SCRATCH_VIEJO / ("revision_%s.npz" % clip)
+    if not ruta.is_file():
+        return None
+    r = _detecciones(clip)
+    if r is None:
+        return None
+    T = r["T"]
+    try:
+        with ruta.open("rb") as fh, np.load(fh, allow_pickle=False) as z:
+            if any(z[k].item() != r[k] for k in ("W", "H", "T")):
+                raise ValueError("dimensiones distintas de det_")
+            B, pres, mask = z["B"], z["pres"], z["mask"]
+            if B.shape != (T, 2, 4) or pres.shape != (T, 2) or mask.shape != (T,):
+                raise ValueError("forma incorrecta de B, pres o mask")
+            if not np.isin(pres, [0, 1]).all() or not np.isin(mask, [0, 1]).all():
+                raise ValueError("pres o mask no binaria")
+            pres, mask = pres.astype(bool), mask.astype(bool)
+            vistas = B[pres]
+            if (B.dtype.kind != "f" or not np.isfinite(vistas).all()
+                    or (vistas < 0).any() or (vistas > 1).any()
+                    or (vistas[:, 2:] <= vistas[:, :2]).any()):
+                raise ValueError("cajas presentes sin coordenadas validas")
+            r.update(B=B, pres=pres, mask=mask, via_pareja="revision")
+            for k in ("motivo", "ambos"):
+                if k in z:
+                    r[k] = z[k].item()
+            if "tramos" in z:
+                r["tramos"] = [(int(a), int(b)) for a, b in z["tramos"]]
+            for k, forma in (("Be", B.shape), ("tipo", pres.shape)):
+                if k in z:
+                    r[k] = z[k]
+                    if r[k].shape != forma:
+                        raise ValueError(f"forma incorrecta de {k}")
+        poses = SCRATCH_VIEJO / ("poses_%s.npz" % clip)
+        if poses.is_file():
+            with poses.open("rb") as fh, np.load(fh, allow_pickle=False) as z:
+                if any(k in z and z[k].item() != r[k] for k in ("W", "H", "T")):
+                    raise ValueError("dimensiones distintas de poses_")
+                if "B" in z and not np.array_equal(B, z["B"], equal_nan=True):
+                    raise ValueError("las cajas de poses_ corresponden a otra revision")
+    except (OSError, EOFError, BadZipFile, KeyError, ValueError, TypeError) as exc:
+        warnings.warn(f"{clip}: se recalcula la pareja por revision incompatible ({exc})")
+        return None
     return r
 
 
@@ -1591,30 +1669,27 @@ def homografia(bordes, mar, vert, W, H, ancho_m=ANCHO_NOMINAL) -> dict:
             "pp": pp, "mu": mu}
 
 
-def a_metros(hg, pts_img: np.ndarray) -> np.ndarray:
-    """QUE HACE: pasa puntos de la imagen a metros sobre la pista. `pts_img` es (..., 2)."""
-    q = np.asarray(pts_img, "float64")
+def _proyecta_plano(M, pts):
+    """Una medida en el horizonte, o con una coordenada inválida, no tiene posición finita."""
+    q = np.asarray(pts, "float64")
     sh = q.shape[:-1]
     q = q.reshape(-1, 2)
-    o = np.full((len(q), 2), np.nan)
-    fin = np.isfinite(q).all(axis=1)
-    if fin.any():
-        hh = np.concatenate([q[fin], np.ones((fin.sum(), 1))], axis=1).T
-        w = hg["Hi"] @ hh
-        with np.errstate(all="ignore"):
-            o[fin] = (w[:2] / w[2]).T
-    return o.reshape(*sh, 2)
+    hh = np.concatenate([q, np.ones((len(q), 1))], axis=1).T
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        w = M @ hh
+        xy = (w[:2] / w[2]).T
+    xy[~np.isfinite(w[2]) | ~np.isfinite(xy).all(axis=1)] = np.nan
+    return xy.reshape(*sh, 2)
+
+
+def a_metros(hg, pts_img: np.ndarray) -> np.ndarray:
+    """QUE HACE: pasa puntos de la imagen a metros sobre la pista. `pts_img` es (..., 2)."""
+    return _proyecta_plano(hg["Hi"], pts_img)
 
 
 def a_imagen(hg, pts_m: np.ndarray) -> np.ndarray:
     """QUE HACE: la vuelta, de metros sobre la pista a pixeles de la imagen de referencia."""
-    q = np.asarray(pts_m, "float64")
-    sh = q.shape[:-1]
-    q = q.reshape(-1, 2)
-    hh = np.concatenate([q, np.ones((len(q), 1))], axis=1).T
-    w = hg["H"] @ hh
-    with np.errstate(all="ignore"):
-        return (w[:2] / w[2]).T.reshape(*sh, 2)
+    return _proyecta_plano(hg["H"], pts_m)
 
 
 def altura_m(hg, pie_img, cab_img):
@@ -2097,7 +2172,10 @@ def analiza(clip: str, video: str = None, frames: list = None,
     EL ORDEN IMPORTA y cada paso depende del anterior: rotulos -> estabilizacion -> placa limpia ->
     corredor -> bordes -> marcas -> homografia -> controles.
     """
-    r = pareja(clip)
+    r = _pareja_guardada(clip) if PISTA_REVISION else None
+    usa_revision = r is not None
+    if not usa_revision:
+        r = pareja(clip)
     if r is None:
         return {"clip": clip, "ok": False, "motivo": "sin pickle de detecciones"}
     if not r["mask"].any():
@@ -2110,7 +2188,7 @@ def analiza(clip: str, video: str = None, frames: list = None,
             return {"clip": clip, "ok": False, "motivo": "sin video en disco"}
         frames = lee(video, T)
     import pareja_v2 as _PAR
-    if _PAR.PIERNA_K > 0:
+    if not usa_revision and _PAR.PIERNA_K > 0:
         """La pareja otra vez, ahora con los fotogramas, para que coincida con la de la etapa 1
         (puerta de piernas, PAREJA_2026-10-09). Con la puerta apagada no se rehace nada."""
         r = pareja(clip, frames=frames)
@@ -2128,14 +2206,23 @@ def analiza(clip: str, video: str = None, frames: list = None,
     estabilizacion; y la estabilizacion necesita la mascara para no poner puntos de seguimiento
     sobre un rotulo, que estan quietos en pantalla y arrastran la estimacion hacia cero. La primera
     pasada es un arranque: con RANSAC los puntos del rotulo son minoria y se rechazan."""
-    M0, dmax0 = estabiliza(frames, sel, r["cajas"], r["cuadros"], W, H, cero)
-    rot, sd_fuera, via_rot = mascara_rotulos(frames, sel, M0, r["cajas"], r["cuadros"], W, H, dmax0)
-    Mall, dmax = estabiliza(frames, ks, r["cajas"], r["cuadros"], W, H, rot, ref=ref)
+    cajas, cuadros = r["cajas"], r["cuadros"]
+    if usa_revision and "tipo" in r:
+        # Las redetecciones en recorte no estan en det_. Taparlas tambien al estimar el suelo,
+        # manteniendo los indices originales de det_ para los consumidores de _r.
+        redet = (r["tipo"] == 3) & r["pres"]
+        if redet.any():
+            nuevas = r["B"][redet] * [W, H, W, H]
+            cajas = np.concatenate((np.asarray(cajas).reshape(-1, 4), nuevas))
+            cuadros = np.concatenate((cuadros, np.nonzero(redet)[0]))
+    M0, dmax0 = estabiliza(frames, sel, cajas, cuadros, W, H, cero)
+    rot, sd_fuera, via_rot = mascara_rotulos(frames, sel, M0, cajas, cuadros, W, H, dmax0)
+    Mall, dmax = estabiliza(frames, ks, cajas, cuadros, W, H, rot, ref=ref)
     Mk = np.tile(np.eye(3), (T, 1, 1))
     for j, k in enumerate(ks):
         Mk[k] = Mall[j]
     Ms = [Mall[j] for j in jsel]
-    pl, cob = placa(frames, sel, Ms, r["cajas"], r["cuadros"], W, H)
+    pl, cob = placa(frames, sel, Ms, cajas, cuadros, W, H)
     if pl is None:
         return {"clip": clip, "ok": False, "motivo": "no se pudo construir la placa"}
     P = _pies_caja(r)

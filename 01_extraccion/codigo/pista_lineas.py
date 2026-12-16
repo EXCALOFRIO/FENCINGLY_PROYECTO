@@ -35,12 +35,33 @@ class FrameFeat:
     s: float = 1.0                   # escala análisis / original
 
 
+def movimiento_camara(origen, destino, paneo=False):
+    """Flujo del fondo en píxeles de análisis. Un paneo uniforme conserva la perspectiva."""
+    H, inliers = cv2.findHomography(origen, destino, cv2.RANSAC, 2.0)
+    if (H is None or inliers is None or inliers.sum() < 10
+            or not np.isfinite(H).all() or np.linalg.matrix_rank(H) != 3):
+        return None, 0
+    if paneo:
+        # Evitar acumular pequeños cambios ficticios de escala al propagar cientos
+        # de cuadros. Si hay zoom o giro apreciable, conservar la homografía.
+        flujo = (destino - origen).reshape(-1, 2)
+        desplazamiento = np.median(flujo, axis=0)
+        residuo = np.linalg.norm(flujo - desplazamiento, axis=1)
+        if np.percentile(residuo, 75) <= 1.5:
+            H = np.eye(3)
+            H[:2, 2] = desplazamiento
+            return H, int((residuo <= 1.5).sum())
+    return H, int(inliers.sum())
+
+
 class PisteFeatures:
     def __init__(self, cfg_video: dict, frame_wh: tuple[int, int]):
         w, h = frame_wh
         self.s = min(1.0, cfg_video["analysis_width"] / w)
         self.aw, self.ah = int(round(w * self.s)), int(round(h * self.s))
         self.cut_thr = cfg_video["cut_threshold"]
+        self.contraste_color = cfg_video.get("contraste_color", False)
+        self.paneo = cfg_video.get("paneo", False)
         self.prev_gray = None
         self.prev_hist = None
         self.feats: list[FrameFeat] = []
@@ -104,12 +125,17 @@ class PisteFeatures:
                 nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, pts, None, winSize=(21, 21), maxLevel=3)
                 good = st.reshape(-1) == 1
                 if good.sum() >= 12:
-                    Hs, inl = cv2.findHomography(pts[good], nxt[good], cv2.RANSAC, 2.0)
-                    if Hs is not None and inl is not None and inl.sum() >= 10:
+                    Hs, n_flow = movimiento_camara(pts[good], nxt[good], self.paneo)
+                    if Hs is not None:
                         G = self._Si @ Hs @ self._S
-                        n_flow = int(inl.sum())
         self.prev_gray, self.prev_hist, self._prev_mask = gray, hist, mask
-        f = FrameFeat(segs, G, bool(cut), n_flow, gray, mask, self.s)
+        # En una pista amarilla una raya blanca apenas cambia la luminancia.
+        # Conservar el canal más oscuro en la segunda pasada, sin duplicar el vídeo en RAM.
+        banda = gray
+        if self.contraste_color:
+            b, g, r = cv2.split(small)
+            banda = cv2.min(cv2.min(b, g), r)
+        f = FrameFeat(segs, G, bool(cut), n_flow, banda, mask, self.s)
         self.feats.append(f)
         return f
 
@@ -240,6 +266,7 @@ class FrameObs:
     dashed: list | None = None         # por línea transversal: ¿es discontinua? (típico de la central)
     zchange: list | None = None        # por línea: salto de intensidad entre ambos lados (cambio de zona)
     model_pts: np.ndarray | None = None  # keypoints del modelo aprendido (14,3) img
+    polarity: list | None = None        # trazo más claro (+1) u oscuro (-1) que el piso
 
 
 def piste_keypoints_m(cfg) -> np.ndarray:
@@ -248,7 +275,7 @@ def piste_keypoints_m(cfg) -> np.ndarray:
     return np.array([[x, y] for x in cfg["lines_m"] for y in (-W / 2, W / 2)], np.float32)
 
 
-def observe(feat: FrameFeat, feet: np.ndarray, heights: np.ndarray, frame_wh) -> FrameObs:
+def observe(feat: FrameFeat, feet: np.ndarray, heights: np.ndarray, frame_wh, centrales=False) -> FrameObs:
     """Bordes y líneas transversales de un frame usando los pies de los tiradores como ancla.
 
     feet: (2,2) puntos de apoyo (nan si falta); heights: (2,) altura de caja en px.
@@ -288,6 +315,10 @@ def observe(feat: FrameFeat, feet: np.ndarray, heights: np.ndarray, frame_wh) ->
     if min(abs(_ang(far) - _ang(near)), 180 - abs(_ang(far) - _ang(near))) > 20:
         obs.near = None
         return obs
+    if centrales:
+        if np.isfinite(heights).any():
+            obs.trans, obs.polarity = marcas_pintadas(feat, far, near, w, float(np.nanmedian(heights)))
+        return obs
     found = transverse_in_band(feat, far, near, w)
     obs.trans = [(a, b) for a, b, _, _ in found]
     obs.dashed = [d for _, _, d, _ in found]
@@ -300,6 +331,138 @@ def _ang(l):
 
 
 BAND_W, BAND_H = 1024, 64
+
+
+def marcas_pintadas(feat, far, near, w, altura):
+    """Busca el centro de rayas claras u oscuras con suelo visible a ambos lados.
+
+    Un cambio de color de zona, el límite de una máscara o el borde del encuadre
+    por sí solos no forman una raya. Las distancias horizontales escalan con el cuerpo.
+    """
+    width = feat.gray.shape[1]
+    src = np.float32([[0, _y_at(far, 0)], [w, _y_at(far, w)],
+                      [w, _y_at(near, w)], [0, _y_at(near, 0)]]) * feat.s
+    if np.any(src[[3, 2], 1] <= src[:2, 1]) or not np.isfinite(src).all():
+        return [], []
+    dst = np.float32([[0, 0], [width, 0], [width, BAND_H], [0, BAND_H]])
+    warp = cv2.getPerspectiveTransform(src, dst)
+    if not np.isfinite(warp).all() or np.linalg.matrix_rank(warp) != 3:
+        return [], []
+    inv = np.linalg.inv(warp)
+    band = cv2.warpPerspective(feat.gray, warp, (width, BAND_H)).astype(np.float32)
+    valid = cv2.warpPerspective(feat.valid, warp, (width, BAND_H), flags=cv2.INTER_NEAREST)
+    radio = max(4, round(altura * feat.s * 0.045))
+    if 2 * radio >= width:
+        return [], []
+    smooth = cv2.GaussianBlur(band, (3, 3), 0.8)
+    izq = np.roll(smooth, radio, axis=1)
+    der = np.roll(smooth, -radio, axis=1)
+    contraste = smooth - np.clip(smooth, np.minimum(izq, der), np.maximum(izq, der))
+    contraste[cv2.erode(valid, np.ones((3, 2 * radio + 1), np.uint8)) == 0] = 0
+    contraste[:, :radio] = contraste[:, -radio:] = 0
+    contraste[:3] = contraste[-3:] = 0
+    d = np.abs(contraste)
+    maximos = (d >= 13) & (d == cv2.dilate(d, np.ones((1, 2 * radio + 1), np.uint8)))
+    segmentos = cv2.HoughLinesP(maximos.astype(np.uint8), 1, np.pi / 180, threshold=10,
+                                minLineLength=18, maxLineGap=19)
+    if segmentos is None:
+        return [], []
+    yy, xx = np.where(maximos)
+    candidatas = []
+    for x1, y1, x2, y2 in segmentos.reshape(-1, 4):
+        if abs(y2 - y1) < 16 or abs(x2 - x1) > 2 * abs(y2 - y1):
+            continue
+        slope = (x2 - x1) / (y2 - y1)
+        x0 = x1 - y1 * slope
+        # Reajustar los segmentos cortos a los máximos de toda la franja.
+        for _ in range(2):
+            ok = np.abs(xx - x0 - yy * slope) <= max(2.3, radio * 0.36)
+            if ok.sum() < 15 or np.ptp(yy[ok]) < 16:
+                break
+            slope, x0 = np.polyfit(yy[ok], xx[ok], 1)
+        if ok.sum() < 15 or np.ptp(yy[ok]) < 34:
+            continue
+        valores = contraste[yy[ok], xx[ok]]
+        signo = 1 if np.median(valores) > 0 else -1
+        apoyo = len(np.unique(yy[ok][signo * valores > 0]))
+        centro = x0 + BAND_H / 2 * slope
+        if apoyo < 14 or not 0.015 * width < centro < 0.985 * width:
+            continue
+        extremos = np.float32([[[x0, 0], [x0 + BAND_H * slope, BAND_H]]])
+        pts = cv2.perspectiveTransform(extremos, inv).reshape(2, 2) / feat.s
+        candidatas.append((apoyo, centro, pts, signo))
+    unicas = []
+    for marca in sorted(candidatas, key=lambda m: -m[0]):
+        if all(abs(otra[1] - marca[1]) > radio * 1.3 for otra in unicas):
+            unicas.append(marca)
+    unicas.sort(key=lambda m: m[1])
+    return [m[2] for m in unicas], [m[3] for m in unicas]
+
+
+MARCAS_CENTRALES = (-2., 0., 2.)
+
+
+def ajusta_centrales(lineas, ancho):
+    """Contrasta los seis extremos antes de admitir un cambio de perspectiva."""
+    p = np.asarray(lineas)
+    if p.shape != (3, 2, 2) or not np.isfinite(p).all():
+        return None, np.inf
+    if (np.diff(p[:, :, 0], axis=0) <= 0).any() or (p[:, 1, 1] <= p[:, 0, 1]).any():
+        return None, np.inf
+    tramos = p[2, :, 0] - p[0, :, 0]
+    if not 0.96 < tramos[1] / tramos[0] < 1.6:
+        return None, np.inf
+    H, error = _H_from(lineas, MARCAS_CENTRALES, ancho)
+    if H is None or not np.isfinite(error) or np.linalg.matrix_rank(H) < 3:
+        return None, np.inf
+    # Una división homogénea inválida en OpenCV puede parecer el centro de la pista.
+    w = p @ H[2, :2] + H[2, 2]
+    eps = np.finfo(np.float32).eps
+    if not ((w > eps).all() or (w < -eps).all()):
+        return None, np.inf
+    dx = to_m(H, p)[:, 0] - np.repeat(MARCAS_CENTRALES, 2)
+    if not np.isfinite(dx).all() or np.max(np.abs(dx)) > 0.15 or np.ptp(dx) > 0.10:
+        return None, np.inf
+    return H, error
+
+
+def hipotesis_central(obs, feet, heights, cfg):
+    """Valida el centro con las dos marcas de ±2 m y después ajusta las tres.
+
+    Se exige una única terna de escala plausible y del mismo color relativo.
+    El centro sirve de control independiente del ajuste de cuatro esquinas.
+    """
+    if (not obs.trans or not 3 <= len(obs.trans) <= 8 or not obs.polarity
+            or len(obs.polarity) != len(obs.trans)
+            or not np.isfinite(heights).all() or not np.isfinite(feet).all()):
+        return []
+    altura = float(np.mean(heights))
+    if altura <= 0:
+        return []
+    candidatas = []
+    for i, j, k in itertools.combinations(range(len(obs.trans)), 3):
+        if not obs.polarity[i] == obs.polarity[j] == obs.polarity[k]:
+            continue
+        izq, centro, der = (obs.trans[t] for t in (i, j, k))
+        tramos = (der - izq)[:, 0]
+        if min(tramos) <= 0 or not 0.96 < tramos[1] / tramos[0] < 1.6:
+            continue
+        escala = tramos.mean() / altura * cfg["fencer_height_m"]
+        if not 3.35 < escala < 4.9 or not 0.13 < (centro[1, 1] - centro[0, 1]) / altura < 0.86:
+            continue
+        H, err = _H_from([izq, der], [-2.0, 2.0], cfg["width_m"])
+        if H is None or not np.isfinite(err) or np.linalg.matrix_rank(H) != 3:
+            continue
+        residuos = np.abs(to_m(H, centro)[:, 0])
+        if not np.isfinite(residuos).all() or residuos.max() > 0.26:
+            continue
+        H, err = ajusta_centrales([izq, centro, der], cfg["width_m"])
+        if H is None:
+            continue
+        ll = _scale_prior(H, feet, heights, cfg)
+        if ll >= -6:
+            candidatas.append((ll + 3 - residuos.sum(), H, err, 3, MARCAS_CENTRALES))
+    return candidatas if len(candidatas) == 1 else []
 
 
 def transverse_in_band(feat: FrameFeat, far, near, w) -> list:
@@ -521,6 +684,44 @@ def identify(H_pred, obs: FrameObs, cfg):
     return lines_px, xs
 
 
+def identifica_centrales(H, obs, cfg):
+    """Elige el trazo con menor error en su peor extremo y exige una sola polaridad."""
+    if not obs.trans or not obs.polarity or len(obs.polarity) != len(obs.trans):
+        return [], []
+    grupos = {}
+    for linea, signo in zip(obs.trans, obs.polarity):
+        x = to_m(H, linea)[:, 0]
+        if not np.isfinite(x).all():
+            continue
+        centro = x.mean()
+        marca = min(MARCAS_CENTRALES, key=lambda m: abs(centro - m))
+        error = float(np.max(np.abs(x - marca)))
+        if error >= 2 * cfg["line_match_tol_m"]:
+            continue
+        grupo = grupos.setdefault(signo, {})
+        if marca not in grupo or error < grupo[marca][0]:
+            grupo[marca] = (error, linea)
+    candidatos = [g for g in grupos.values() if len(g) >= 2]
+    if len(candidatos) != 1:
+        return [], []
+    grupo = candidatos[0]
+    xs = sorted(grupo)
+    return [grupo[x][1] for x in xs], xs
+
+
+def confirma_desplazamiento(H, lineas, xs):
+    """Dos marcas centrales pueden corregir el paneo, pero no la perspectiva ni la escala."""
+    if len(xs) != 2 or len(set(xs)) != 2 or not set(xs).issubset(MARCAS_CENTRALES):
+        return None
+    dx = np.repeat(xs, 2) - to_m(H, lineas)[:, 0]
+    # Los cuatro extremos deben sugerir una misma traslación pequeña en metros.
+    if not np.isfinite(dx).all() or np.max(np.abs(dx)) > 0.15 or np.ptp(dx) > 0.10:
+        return None
+    corregida = H.copy()
+    corregida[0] += np.median(dx) * H[2]
+    return corregida
+
+
 def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg: dict, frame_wh,
               model_obs: list | None = None, model_priority: bool = False) -> dict:
     """Homografía imagen->pista por frame.
@@ -534,7 +735,9 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
     T = len(feats)
     W = cfg["width_m"]
     kpm = piste_keypoints_m(cfg)
-    obs = [observe(f, feet[t], heights[t], frame_wh) for t, f in enumerate(feats)]
+    centrales = cfg.get("marcas_centrales", False)
+    asociar = identifica_centrales if centrales else identify
+    obs = [observe(f, feet[t], heights[t], frame_wh, centrales) for t, f in enumerate(feats)]
 
     def model_H(t):
         if model_obs is None or model_obs[t] is None:
@@ -552,7 +755,7 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
         return H, reproj_px(H, k[ok, :2], kpm[ok]), int(ok.sum())
 
     # Segmentos sin cortes
-    seg_start = sorted(set(t for t in range(T) if t == 0 or feats[t].cut))
+    seg_start = [t for t in range(T) if t == 0 or feats[t].cut or feats[t].G is None]
     bounds = list(zip(seg_start, seg_start[1:] + [T]))
 
     anchors = []
@@ -570,7 +773,10 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
             Hm, em, nm = model_H(t)
             if Hm is not None and em < 4.0 and nm >= 6:
                 seeds.append((2.0 + 0.1 * nm, t, Hm, em, nm, "model", None))
-            hy = hypothesize(obs[t], feet[t], heights[t], cfg)
+            if centrales:
+                hy = hipotesis_central(obs[t], feet[t], heights[t], cfg)
+            else:
+                hy = hypothesize(obs[t], feet[t], heights[t], cfg)
             if hy:
                 ll, H, err, k, xs = hy[0]
                 margin = ll - hy[1][0] if len(hy) > 1 else 3.0
@@ -580,6 +786,8 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
             continue
         n_seeds = len(seeds)
         seeds, sup = _consensus(seeds, feats, a, b, kpm, frame_wh)
+        if centrales and len({seed[1] for seed in seeds}) < 3:
+            continue
         anchors.append({"segment": [a, b], "n_seeds": n_seeds, "support": sup, "frame": seeds[0][1],
                         "lines_m": seeds[0][6], "n_agree": len(seeds)})
         # 2) propagación desde las mejores semillas (hacia delante y hacia atrás)
@@ -610,9 +818,13 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
                         Hm, em, nm = model_H(t)
                         if Hm is not None and em < 4.0 and _H_disagreement(Hm, Hp, kpm, frame_wh) < 0.6:
                             cand_model = (Hm, min(0.95, 0.5 + 0.05 * nm), em, nm // 2, "model")
-                        lp, xs = identify(Hp, obs[t], cfg)
-                        if len(lp) >= 2:
-                            Ho, eo = _H_from(lp, xs, W)
+                        lp, xs = asociar(Hp, obs[t], cfg)
+                        if centrales and len(lp) == 2:
+                            corregida = confirma_desplazamiento(Hp, lp, xs)
+                            if corregida is not None:
+                                cand_lines = (corregida, max(c, 0.5), np.nan, 2, "translation")
+                        elif len(lp) >= 2:
+                            Ho, eo = ajusta_centrales(lp, W) if centrales else _H_from(lp, xs, W)
                             if Ho is not None and eo < 5.0 and _H_disagreement(Ho, Hp, kpm, frame_wh) < 0.8:
                                 cand_lines = (Ho, min(0.95, 0.45 + 0.12 * len(lp) - 0.03 * eo), eo, len(lp), "lines")
                         order = (cand_model, cand_lines) if model_priority else (cand_lines, cand_model)
@@ -629,7 +841,19 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
                     t += direction
         Hs[a:b], conf[a:b], rep[a:b], nl[a:b], method[a:b] = seg_H, seg_c, seg_r, seg_n, seg_m
 
-    return {"H": Hs, "conf": conf, "reproj_px": rep, "n_lines": nl, "method": method, "obs": obs, "anchors": anchors}
+    cortes = np.zeros(T, dtype=bool)
+    cortes[seg_start] = True
+    return {"H": Hs, "conf": conf, "reproj_px": rep, "n_lines": nl, "method": method, "obs": obs,
+            "anchors": anchors, "cortes": cortes}
+
+
+def estabilizacion(feats, cortes):
+    """De cada imagen a la primera de su plano. Solo se usa para movimientos en imagen."""
+    matrices = np.tile(np.eye(3), (len(feats), 1, 1))
+    for t in range(1, len(feats)):
+        if not cortes[t]:
+            matrices[t] = matrices[t - 1] @ np.linalg.inv(feats[t].G)
+    return matrices
 
 
 def _cumulative(feats, a, b):

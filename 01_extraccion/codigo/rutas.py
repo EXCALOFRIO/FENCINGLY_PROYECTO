@@ -62,9 +62,9 @@ PISTA = _env("FENCINGLY_PISTA", PISTA)
 para los ENSAYOS (2026-10-13): con `FENCINGLY_TRABAJO` y esta en un scratch, un ensayo de la corrida
 no escribe nada en las salidas de verdad."""
 
-VIDEOS = _env("FENCINGLY_VIDEOS", "D:/FENCINGLY_VIDEOS_RAW")
-SCRATCH = _env("SCRATCH", "D:/FENCINGLY_SCRATCH")
-HF = _env("HF_HOME", "D:/FENCINGLY_HF")
+VIDEOS = _env("FENCINGLY_VIDEOS", "D:/FENCINGLY_VIDEOS_RAW" if os.name == "nt" else TRABAJO / "videos")
+SCRATCH = _env("SCRATCH", "D:/FENCINGLY_SCRATCH" if os.name == "nt" else TRABAJO / "scratch")
+HF = _env("HF_HOME", "D:/FENCINGLY_HF" if os.name == "nt" else pathlib.Path.home() / ".cache/huggingface")
 """LA CACHE DE PESOS (Sapiens 2 pose, pointmap, profundidad), y por que en D: (2026-10-08).
 
 Hasta hoy el defecto apuntaba al scratchpad TEMPORAL de la sesion 73a45131: el mismo error que el
@@ -293,6 +293,21 @@ def espera_ram(gb, tope_s=1200):
     return time.time() - t0
 
 
+def dispositivo():
+    """Un único dispositivo para detección y pose, también en el modo CPU de prueba."""
+    import torch
+    elegido = os.environ.get("FENCINGLY_DEVICE", "auto")
+    if elegido not in {"cpu", "cuda", "auto"}:
+        raise ValueError("FENCINGLY_DEVICE debe ser auto, cuda o cpu")
+    if elegido == "cpu":
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    if elegido == "cuda":
+        raise RuntimeError("CUDA no está disponible. Activa un entorno GPU o selecciona cpu.")
+    return "cpu"
+
+
 def pesos_yolo():
     """QUE DEVUELVE: el .pt local si esta, y si no el nombre pelado para que ultralytics lo baje.
 
@@ -316,6 +331,11 @@ def hf_modelo(nombre):
     d = HF / "hub" / ("models--facebook--%s" % nombre) / "snapshots"
     if d.is_dir():
         snaps = sorted(p for p in d.iterdir() if p.is_dir())
+        if nombre == "sapiens2-pose-0.4b":
+            # Un corte de red puede dejar la carpeta creada antes de terminar los pesos.
+            archivos = ("config.json", "model.safetensors", "preprocessor_config.json")
+            snaps = [p for p in snaps if all((p / f).is_file() and (p / f).stat().st_size
+                                             for f in archivos)]
         if snaps:
             _una_vez("hf_" + nombre, "hf: %s -> %s%s"
                      % (nombre, snaps[-1].name,

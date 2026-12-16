@@ -152,6 +152,18 @@ def detect_cuts(frames: np.ndarray, size=(160, 90), hist_thr: float = 0.30, hist
     return (out, {"hist": hist_d, "resp": resp_s, "changed": changed}) if return_series else out
 
 
+def mascara_cortes(video, total, frames=None):
+    """Reutiliza la decodificación de pareja y recupera los cortes de campañas antiguas."""
+    if frames is None:
+        frames = [cv2.resize(im, (160, 90), interpolation=cv2.INTER_AREA)
+                  for _, im in Clip(video).frames(stop=total)]
+    if len(frames) != total:
+        raise OSError(f"El vídeo y la pareja tienen duraciones distintas ({len(frames)}/{total})")
+    cortes = np.zeros(total, dtype=bool)
+    cortes[detect_cuts(frames)] = True
+    return cortes
+
+
 def overlay_band_y0(h: int) -> int:
     """Inicio (fila) de la banda del overlay FIE: ~78 % de la altura. Todo lo que este por debajo se recorta."""
     return int(h * 0.78)

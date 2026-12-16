@@ -101,7 +101,8 @@ def redetecta_cuadro(yolo, frame, caja_est, W, H, imgsz=640):
     if cx1 - cx0 < 24 or cy1 - cy0 < 24:
         return None
     sub = np.ascontiguousarray(frame[cy0:cy1, cx0:cx1])
-    r = yolo.predict(sub, imgsz=imgsz, conf=0.05, verbose=False, device=0)[0]
+    r = yolo.predict(sub, imgsz=imgsz, conf=0.05, verbose=False,
+                     device="cpu" if yolo.device.type == "cpu" else 0)[0]
     if r.boxes is None or not len(r.boxes):
         return None
     cajas = r.boxes.xyxy.cpu().numpy().astype("float64")

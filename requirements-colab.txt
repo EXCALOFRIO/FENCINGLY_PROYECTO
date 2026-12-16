@@ -23,8 +23,8 @@
 #   numpy 2.5.2 (venv de extraccion) / 2.5.3 (venv de HF)   pandas 3.0.5   scipy 1.18.1
 #   opencv 5.0.0.93   matplotlib 3.11.1   huggingface_hub 1.30.0
 
-ultralytics>=8.4
-transformers>=5.16
+ultralytics>=8.4.142,<9
+transformers>=5.16.1,<6
 torch>=2.6
 numpy>=2.0
 pandas>=2.2
@@ -33,3 +33,4 @@ matplotlib>=3.8
 opencv-python-headless>=4.10
 huggingface_hub>=0.30
 tqdm
+filelock>=3.16
