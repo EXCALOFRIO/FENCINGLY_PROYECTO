@@ -49,6 +49,9 @@ DESV_MAX_M = 0.6
 movimiento: en 0,15 s ni una flecha (~5-6 m/s) recorre eso respecto a su propia mediana."""
 V_MAX = 8.0
 """m/s entre dos cuadros medidos seguidos. La flecha llega a ~5-6 m/s; por encima de 8 es un salto."""
+VELOCIDAD_SIMULTANEA = os.environ.get("FENCINGLY_SCOUT_VELOCIDAD") == "simultanea"
+"""Experimento de CPU. FENCINGLY_SCOUT_VELOCIDAD=simultanea evalúa los saltos de una pasada
+con las mismas posiciones de partida. Pendiente de repetir la validación con series reales."""
 CRUCE_M = 0.5
 """El de la derecha mas de medio metro a la izquierda del de la izquierda: identidad o homografia mal."""
 HUECO_MAX_S = 0.5
@@ -66,29 +69,40 @@ def _proyecta(H, conf, pies, min_conf):
     import pista_lineas as PL
     T = len(H)
     xy = np.full((T, 2, 2), np.nan, np.float64)
-    mot = np.full((T, 2), -1, np.int8)
-    hok = np.isfinite(H.reshape(T, -1)).all(1) & (conf >= min_conf)
-    for t in range(T):
-        for s in (0, 1):
-            if not hok[t]:
-                mot[t, s] = 0
-            elif not np.isfinite(pies[t, s]).all():
-                mot[t, s] = 1
-            else:
-                xy[t, s] = PL.to_m(H[t], pies[t, s][None])[0]
+    mot = np.full((T, 2), MOTIVOS.index("sin_h"), np.int8)
+    H = np.asarray(H, np.float64)
+    hok = np.isfinite(H).all(axis=(1, 2)) & np.isfinite(conf) & (conf >= min_conf)
+    hok[hok] = np.linalg.matrix_rank(H[hok]) == 3
+
+    # perspectiveTransform devuelve (0, 0) si |w| <= FLT_EPSILON. Comprobar el
+    # denominador con los mismos puntos float32 que to_m: el centro real sí es válido.
+    with np.errstate(invalid="ignore", over="ignore"):
+        p = np.asarray(pies, np.float32)
+        w = H[:, 2, 0, None] * p[..., 0] + H[:, 2, 1, None] * p[..., 1] + H[:, 2, 2, None]
+    tiene_pie = np.isfinite(p).all(axis=2)
+    mot[hok[:, None] & ~tiene_pie] = MOTIVOS.index("sin_pies")
+    ok = hok[:, None] & tiene_pie & np.isfinite(w) & (np.abs(w) > np.finfo(np.float32).eps)
+    for t in np.flatnonzero(ok.any(axis=1)):
+        xy[t] = PL.to_m(H[t], p[t])
+    ok &= np.isfinite(xy).all(axis=2)
+    xy[~ok] = np.nan
+    mot[ok] = -1
     return xy, mot
 
 
 def _mediana_movil(x, w):
-    """Mediana de los valores finitos en una ventana centrada de `w` cuadros (None donde hay menos de 3)."""
-    T = len(x)
-    out = np.full(T, np.nan)
-    h = w // 2
-    for t in range(T):
-        v = x[max(0, t - h):t + h + 1]
-        v = v[np.isfinite(v)]
-        if len(v) >= 3:
-            out[t] = np.median(v)
+    """Mediana finita de cada ventana centrada, NaN donde hay menos de 3 datos."""
+    out = np.full(len(x), np.nan)
+    if len(x) < 3:
+        return out
+    h = min(w // 2, len(x))
+    x = np.where(np.isfinite(x), x, np.nan)
+    v = np.lib.stride_tricks.sliding_window_view(np.pad(x, h, constant_values=np.nan), 2 * h + 1)
+    # Ordenar las ventanas de una vez. Los NaN quedan al final, incluidos los del borde.
+    n = np.isfinite(v).sum(axis=1)
+    i = np.flatnonzero(n >= 3)
+    s = np.sort(v, axis=1)
+    out[i] = (s[i, (n[i] - 1) // 2] + s[i, n[i] // 2]) * 0.5
     return out
 
 
@@ -112,11 +126,17 @@ def _limpia(xy, mot, fps):
             malos = np.flatnonzero(v > V_MAX)
             if not len(malos):
                 break
-            med = _mediana_movil(xy[:, s, 0], w)
+            # Dos velocidades excesivas pueden compartir un único punto malo. En la versión
+            # histórica, si se borra al llegar a él, al salir de él se compara NaN con db y
+            # también se borra el siguiente. La copia aísla las decisiones de esta pasada.
+            x = xy[:, s, 0]
+            if VELOCIDAD_SIMULTANEA:
+                x = x.copy()
+            med = _mediana_movil(x, w)
             for m in malos:
                 a, b = idx[m], idx[m + 1]
-                da = abs(xy[a, s, 0] - med[a]) if np.isfinite(med[a]) else 0.0
-                db = abs(xy[b, s, 0] - med[b]) if np.isfinite(med[b]) else 0.0
+                da = abs(x[a] - med[a]) if np.isfinite(med[a]) else 0.0
+                db = abs(x[b] - med[b]) if np.isfinite(med[b]) else 0.0
                 q = a if da > db else b
                 mot[q, s] = MOTIVOS.index("velocidad")
                 xy[q, s] = np.nan
@@ -174,7 +194,9 @@ def posiciones(clip, trabajo=None):
         return None
     with np.load(ph, allow_pickle=True) as z:
         H, conf, pies = z["H"].astype(np.float64), z["conf"].astype(np.float64), z["pies"].astype(np.float64)
-        fps, tf, min_conf = float(z["fps"]) or 30.0, int(z["cuadro_tocado"]), float(z["min_conf"])
+        fps, tf, min_conf = float(z["fps"]), int(z["cuadro_tocado"]), float(z["min_conf"])
+        if not np.isfinite(fps) or fps <= 0:
+            fps = 30.0
     with np.load(pp, allow_pickle=True) as z:
         mask = z["mask"].astype(bool)
     T = len(H)
