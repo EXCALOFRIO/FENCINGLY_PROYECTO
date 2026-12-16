@@ -177,6 +177,42 @@ class Recuperacion(unittest.TestCase):
 
 
 class Planos(unittest.TestCase):
+    def test_los_umbrales_del_clip_se_conservan_en_un_segundo_plano_corto(self):
+        import cono_lib
+        import eventos_campana as eventos
+        import posicion
+
+        n = 60
+        cajas = np.tile([.1, .2, .2, .8], (n, 2, 1))
+        r = dict(B=cajas, pres=np.ones((n, 2), bool), mask=np.ones(n, bool), W=640, H=480, T=n)
+        res = dict(_r=r, _Mk=np.tile(np.eye(3), (n, 1, 1)))
+        cortes = np.arange(n) == 40
+        poses = dict(KP=np.zeros((n, 2, 308, 2)), SC=np.zeros((n, 2, 308)),
+                     origen=np.zeros((n, 2)))
+        # El segundo plano solo tiene 20 cuadros, con una extensión sostenida en 13.
+        poses["SC"][:, 0, [5, 6, 9, 10, 21]] = 1.
+        poses["KP"][:, 0, [9, 10], 1] = 50
+        poses["KP"][:, 0, 21, 0] = 50
+        poses["KP"][44:57, 0, 21, 0] = 75
+        p1 = np.zeros((n, 2, 2))
+        p1[:, 1, 0] = 3
+        p2 = p1.copy()
+        p2[:, :, 0] += .55
+        p2[44:52, 0, 0] += np.arange(1, 9) * .04
+        p2[52:, 0, 0] += .32
+        ap = posicion.resumen_apoyos((p1 + p2) / 2, p1, p2, poses["origen"], r["mask"])
+        with patch.object(cono_lib, "mano_armada", return_value=("A", {})):
+            for pista in (None, ap):
+                lista = eventos.eventos_por_tramo(res, pista, 30, poses, cortes)
+                extensiones = [(e["inicio"], e["fin"]) for e in lista if e["tipo"] == "brazo"]
+                self.assertEqual(extensiones, [(44, 56)])
+                if pista is not None:
+                    self.assertEqual([e["guardia_m"] for e in lista if e["tipo"] == "fondo"], [.55])
+            # Un intervalo elevado a ambos lados del corte no puede unir dos segmentos cortos.
+            poses["KP"][:, 0, 21, 0] = 50
+            poses["KP"][38:42, 0, 21, 0] = 75
+            self.assertEqual(eventos.eventos_por_tramo(res, None, 30, poses, cortes), [])
+
     def test_el_salto_de_camara_no_inicia_una_accion(self):
         import eventos_campana as eventos
 

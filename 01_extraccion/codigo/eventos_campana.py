@@ -26,26 +26,34 @@ def apoyos(scout, cal, poses):
 
 
 def eventos_por_tramo(res, ap, fps, poses, cortes):
-    """Aísla las velocidades y ventanas del detector antes de calcular los eventos."""
+    """Comparte las referencias del clip, pero aísla velocidades y ventanas por plano."""
     r = res["_r"]
+    tramos = [s for s in scouting_v2.tramos(r["mask"], cortes) if s.stop - s.start >= 12]
+    if not tramos:
+        return []
+    guardia = posicion.guardia_clip(ap["dpies"], r["mask"]) if ap is not None else None
     eventos = []
-    for tramo in scouting_v2.tramos(r["mask"], cortes):
+    for tramo in tramos:
         n = tramo.stop - tramo.start
-        if n < 12:
-            continue
         pareja = dict(T=n, W=r["W"], H=r["H"], B=r["B"][tramo],
                       pres=r["pres"][tramo], mask=r["mask"][tramo])
         plano = {"_r": pareja, "_Mk": res["_Mk"][tramo]}
-        posturas = {k: poses[k][tramo] for k in ("KP", "SC", "origen")}
         if ap is None:
-            detectados = posicion.eventos_sin_homografia(plano, fps, posturas)
+            detectados = posicion.eventos_sin_homografia(plano, fps)
         else:
+            posturas = {k: poses[k][tramo] for k in ("KP", "SC", "origen")}
             posiciones = {k: ap[k][tramo] for k in ("C", "P1", "P2", "dpies")}
-            detectados = posicion.eventos(posiciones, pareja, fps, posturas, res=plano)
+            detectados = posicion.eventos(posiciones, pareja, fps, posturas, res=plano,
+                                          guardia=guardia, eje_brazo=None)
         for evento in detectados:
             for campo in ("inicio", "fin", "cuadro"):
                 evento[campo] += int(tramo.start)
             eventos.append(evento)
+    centro = ap["C"] if ap is not None else np.full((r["T"], 2, 2), np.nan)
+    acciones = [e for e in eventos if e["tipo"] == "accion"]
+    eventos += posicion._brazos(poses, r, centro, np.flatnonzero(r["mask"]),
+                                acciones=acciones, tramos=tramos)
+    eventos.sort(key=lambda e: (e["cuadro"], e["lado"]))
     return eventos
 
 

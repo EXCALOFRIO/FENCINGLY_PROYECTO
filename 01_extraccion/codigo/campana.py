@@ -32,7 +32,7 @@ SALIDAS = {
 ETAPAS = tuple(SALIDAS)
 # La versión del estado describe su estructura. Cada etapa tiene además su
 # propia revisión de cálculo, para conservar las detecciones y las poses caras.
-REVISION = {"luces": 3, "pista": 8, "eventos": 5}
+REVISION = {"luces": 3, "pista": 8, "eventos": 6}
 NPZ = {"revision", "detx", "poses", "pista_h", "scout", "movimiento"}
 CONTROLES_EVENTO = ("lado_valido", "pose_fiable", "pista_medida", "fisica_evento")
 

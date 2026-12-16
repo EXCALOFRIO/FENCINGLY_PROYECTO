@@ -630,22 +630,7 @@ def _suave(x, n=5):
     return y
 
 
-def eventos(ap, r, fps, poses=None, paso=4, eje_brazo="hombro", res=None) -> list:
-    """QUE HACE: la lista de eventos, cada uno con su cuadro, su posicion en metros y su magnitud en
-    metros. Ver la cabecera del modulo para el criterio de cada tipo.
-
-    `paso` y `eje_brazo` estan para poder sacar LA LINEA BASE GRATIS: `paso=1` es el criterio de paso
-    de la seccion 23.8 y `eje_brazo="codo"` es el eje de brazo de entonces, asi que las dos versiones
-    se pueden correr sobre los mismos datos y dar las dos cifras juntas. No son opciones para elegir
-    a gusto: la version que se publica es la de por defecto.
-    """
-    mask = r["mask"]
-    T = r["T"]
-    ks = np.nonzero(mask)[0]
-    if len(ks) < 12:
-        return []
-    ev = []
-    C, P1, P2, dpies = ap["C"], ap["P1"], ap["P2"], ap["dpies"]
+def guardia_clip(dpies, mask):
     """LA GUARDIA DEL CLIP es la referencia libre de escala con la que se normalizan los umbrales del
     fondo y el rasgo del pico. Se toma por TIRADOR, porque los dos pueden tener la caja medida con
     distinta calidad; si un tirador no tiene separacion de pies medible se cae a la nominal y queda
@@ -661,6 +646,29 @@ def eventos(ap, r, fps, poses=None, paso=4, eje_brazo="hombro", res=None) -> lis
         causas no se distinguen con lo que hay. Asi que se usa la medida y se marca: la columna
         `guardia_plausible` del CSV dice si cae en 0,50-0,90 m, que es la guardia de un floretista, y
         quien no se la crea puede filtrar."""
+    return guardia
+
+
+def eventos(ap, r, fps, poses=None, paso=4, eje_brazo="hombro", res=None, guardia=None) -> list:
+    """QUE HACE: la lista de eventos, cada uno con su cuadro, su posicion en metros y su magnitud en
+    metros. Ver la cabecera del modulo para el criterio de cada tipo.
+
+    `paso` y `eje_brazo` estan para poder sacar LA LINEA BASE GRATIS: `paso=1` es el criterio de paso
+    de la seccion 23.8 y `eje_brazo="codo"` es el eje de brazo de entonces, asi que las dos versiones
+    se pueden correr sobre los mismos datos y dar las dos cifras juntas. No son opciones para elegir
+    a gusto: la version que se publica es la de por defecto.
+
+    Al procesar un plano, la campaña pasa la guardia del clip y usa eje_brazo=None para
+    calcular después las extensiones con las referencias del clip y las acciones de cada plano.
+    """
+    mask = r["mask"]
+    ks = np.nonzero(mask)[0]
+    if len(ks) < 12:
+        return []
+    ev = []
+    C, P1, P2, dpies = ap["C"], ap["P1"], ap["P2"], ap["dpies"]
+    if guardia is None:
+        guardia = guardia_clip(dpies, mask)
     for lado in (0, 1):
         rival = 1 - lado
         sx = _suave(C[:, lado, 0])
@@ -685,7 +693,8 @@ def eventos(ap, r, fps, poses=None, paso=4, eje_brazo="hombro", res=None) -> lis
     acc = _acciones(C, ks, fps)
     ev += acc
     if poses is not None:
-        ev += _brazos(poses, r, C, ks, eje=eje_brazo, acciones=acc)
+        if eje_brazo is not None:
+            ev += _brazos(poses, r, C, ks, eje=eje_brazo, acciones=acc)
         ev += _botes(poses, r, C, ks, res, fps)
     """EL ARBITRAJE, y despues el ASERTO de exclusividad. Ver `arbitra` para como decide."""
     fuera = []
@@ -1593,7 +1602,27 @@ def _mascara_acciones(acciones, T):
     return m
 
 
-def _brazos(poses, r, C, ks, eje="hombro", acciones=None):
+def _picos_extension(longitudes, base, ks, tramos):
+    """Suaviza y delimita cada extensión dentro de su propio plano."""
+    for tramo in tramos:
+        suave = _suave(longitudes[tramo], 3)
+        alto = suave > BRAZO_UMBRAL * base
+        i = max(0, ks[0] - tramo.start)
+        fin = min(len(alto), ks[-1] + 1 - tramo.start)
+        while i < fin:
+            if not alto[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < fin and alto[j + 1]:
+                j += 1
+            if j - i + 1 >= BRAZO_MIN_CUADROS:
+                pico = i + np.argmax(suave[i:j + 1])
+                yield int(tramo.start + i), int(tramo.start + j), int(tramo.start + pico), float(suave[pico])
+            i = j + 1
+
+
+def _brazos(poses, r, C, ks, eje="hombro", acciones=None, tramos=None):
     """CRITERIO DE EXTENSION DE BRAZO, declarado: el largo del eje `hombro -> raiz de la mano` en
     fraccion del largo del torso pasa de `BRAZO_UMBRAL` veces su mediana del clip y esta subiendo.
 
@@ -1644,6 +1673,9 @@ def _brazos(poses, r, C, ks, eje="hombro", acciones=None):
     import cono_lib as CL
     KP, SC = poses["KP"], poses["SC"]
     T = min(KP.shape[0], r["T"])
+    cuadros = range(T) if tramos is None else ks[ks < T]
+    if tramos is None:
+        tramos = [slice(0, T)]
     out = []
     kw = {}
     if MANO_ACCION:
@@ -1668,7 +1700,7 @@ def _brazos(poses, r, C, ks, eje="hombro", acciones=None):
         hombro = M.get("hombro", 6 if mano == "A" else 5)
         i0 = M["codo"] if eje == "codo" else hombro
         L = np.full(T, np.nan)
-        for k in range(T):
+        for k in cuadros:
             sc = SC[k, lado]
             kp = KP[k, lado]
             if min(sc[i0], sc[M["root"]]) < CONF_MIN:
@@ -1689,37 +1721,22 @@ def _brazos(poses, r, C, ks, eje="hombro", acciones=None):
         if not np.isfinite(base) or base <= 0:
             continue
         p98 = float(np.nanpercentile(L, 98))
-        Ls = _suave(L, 3)
-        alto = Ls > BRAZO_UMBRAL * base
-        i = ks[0]
-        while i <= min(ks[-1], T - 1):
-            if not alto[i]:
-                i += 1
-                continue
-            j = i
-            while j + 1 <= min(ks[-1], T - 1) and alto[j + 1]:
-                j += 1
-            if j - i + 1 >= BRAZO_MIN_CUADROS:
-                kp = int(i + np.nanargmax(Ls[i:j + 1]))
-                pico = float(Ls[kp])
-                """`completa` ES RELATIVA AL PROPIO CLIP y se dice: no hay ninguna medida absoluta
-                del largo del brazo de un tirador, asi que lo unico que se puede afirmar es que esta
-                extension llega a casi lo maximo que ese tirador ha llegado en este clip."""
-                out.append({"tipo": "brazo", "lado": lado, "cuadro": kp, "inicio": int(i),
-                            "fin": int(j), "pos_m": _pos(C, kp, lado),
-                            "magnitud_m": float(pico / base - 1.0),
-                            "unidad_magnitud": "fraccion de torso, crecimiento sobre la mediana",
-                            "ext_torso": float(pico / base),
-                            "ext_frac_p98": round(float(pico / p98), 4)
-                            if np.isfinite(p98) and p98 > 0 else None,
-                            "completa": bool(np.isfinite(p98) and p98 > 0
-                                             and pico >= BRAZO_COMPLETA * p98
-                                             and pico >= BRAZO_COMPLETA_MEDIANA * base),
-                            "mano": mano, "eje": "%s -> raiz de la mano" % eje})
-                if MANO_ACCION:
-                    out[-1]["mano_por"] = _d.get("por")
-                    out[-1]["mano_dudosa"] = _d.get("dudosa")
-            i = j + 1
+        for i, j, kp, pico in _picos_extension(L, base, ks, tramos):
+            # La extensión completa se compara con el propio tirador durante todo el clip.
+            out.append({"tipo": "brazo", "lado": lado, "cuadro": kp, "inicio": i,
+                        "fin": j, "pos_m": _pos(C, kp, lado),
+                        "magnitud_m": float(pico / base - 1.0),
+                        "unidad_magnitud": "fraccion de torso, crecimiento sobre la mediana",
+                        "ext_torso": float(pico / base),
+                        "ext_frac_p98": round(float(pico / p98), 4)
+                        if np.isfinite(p98) and p98 > 0 else None,
+                        "completa": bool(np.isfinite(p98) and p98 > 0
+                                         and pico >= BRAZO_COMPLETA * p98
+                                         and pico >= BRAZO_COMPLETA_MEDIANA * base),
+                        "mano": mano, "eje": "%s -> raiz de la mano" % eje})
+            if MANO_ACCION:
+                out[-1]["mano_por"] = _d.get("por")
+                out[-1]["mano_dudosa"] = _d.get("dudosa")
     return out
 
 
