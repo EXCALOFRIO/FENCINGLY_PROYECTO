@@ -25,6 +25,30 @@ def apoyos(scout, cal, poses):
     return posicion.resumen_apoyos(centro, *pies, estado, scout["util"])
 
 
+def eventos_por_tramo(res, ap, fps, poses, cortes):
+    """Aísla las velocidades y ventanas del detector antes de calcular los eventos."""
+    r = res["_r"]
+    eventos = []
+    for tramo in scouting_v2.tramos(r["mask"], cortes):
+        n = tramo.stop - tramo.start
+        if n < 12:
+            continue
+        pareja = dict(T=n, W=r["W"], H=r["H"], B=r["B"][tramo],
+                      pres=r["pres"][tramo], mask=r["mask"][tramo])
+        plano = {"_r": pareja, "_Mk": res["_Mk"][tramo]}
+        posturas = {k: poses[k][tramo] for k in ("KP", "SC", "origen")}
+        if ap is None:
+            detectados = posicion.eventos_sin_homografia(plano, fps, posturas)
+        else:
+            posiciones = {k: ap[k][tramo] for k in ("C", "P1", "P2", "dpies")}
+            detectados = posicion.eventos(posiciones, pareja, fps, posturas, res=plano)
+        for evento in detectados:
+            for campo in ("inicio", "fin", "cuadro"):
+                evento[campo] += int(tramo.start)
+            eventos.append(evento)
+    return eventos
+
+
 def procesa(clip):
     ruta = campana.local(clip, "scout")
     if not ruta.is_file():
@@ -53,12 +77,11 @@ def procesa(clip):
 
     ruido = {}
     publicable = False
+    eventos = eventos_por_tramo(res, ap, fps, poses, cortes)
     if ap is None:
-        eventos = posicion.eventos_sin_homografia(res, fps, poses)
         datos = {"C": np.full((r["T"], 2, 2), np.nan)}
     else:
         datos = ap
-        eventos = posicion.eventos(ap, r, fps, poses, res=res)
         ruido = posicion.ruido(ap["C"], r["mask"], fps)
         fisica = posicion.controles_fisicos(ap, medidos.all(1), CFG_PISTA["width_m"], centrada=True)
         ruido.update(fisica)

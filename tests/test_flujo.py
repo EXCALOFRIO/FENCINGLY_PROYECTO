@@ -177,6 +177,26 @@ class Recuperacion(unittest.TestCase):
 
 
 class Planos(unittest.TestCase):
+    def test_el_salto_de_camara_no_inicia_una_accion(self):
+        import eventos_campana as eventos
+
+        n = 60
+        cajas = np.tile([.1, .2, .2, .8], (n, 2, 1))
+        cajas[20:, :, [0, 2]] += .3
+        pres = np.ones((n, 2), bool)
+        pres[18] = False
+        r = dict(B=cajas, pres=pres, mask=np.ones(n, bool), W=640, H=480, T=n)
+        res = dict(_r=r, _Mk=np.tile(np.eye(3), (n, 1, 1)))
+        poses = dict(KP=np.zeros((n, 2, 308, 2)), SC=np.zeros((n, 2, 308)),
+                     origen=np.full((n, 2), -1))
+        cortes = np.arange(n) == 20
+        self.assertEqual(eventos.eventos_por_tramo(res, None, 30, poses, cortes), [])
+        # Movimiento dentro del segundo plano. Los índices deben seguir referidos al MP4.
+        cajas[36:44, :, [0, 2]] += np.arange(8)[:, None, None] * .02
+        cajas[44:, :, [0, 2]] += .14
+        accion, = eventos.eventos_por_tramo(res, None, 30, poses, cortes)
+        self.assertEqual((accion["cuadro"], accion["inicio"], accion["fin"]), (37, 37, 53))
+
     def test_recuperar_cortes_de_una_pareja_anterior_sin_repetir_detectores(self):
         from luces_v2.video import Clip, mascara_cortes
 
