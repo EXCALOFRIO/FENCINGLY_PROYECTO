@@ -1673,20 +1673,25 @@ def _brazos(poses, r, C, ks, eje="hombro", acciones=None, tramos=None):
     import cono_lib as CL
     KP, SC = poses["KP"], poses["SC"]
     T = min(KP.shape[0], r["T"])
-    cuadros = range(T) if tramos is None else ks[ks < T]
+    # Las referencias usan las mismas observaciones útiles que la serie. Los intervalos
+    # y las ventanas temporales conservan siempre los índices originales del vídeo.
+    seleccion = slice(0, T) if tramos is None else ks[ks < T]
+    cuadros = np.arange(T)[seleccion]
+    puntos, confianza, cajas = KP[seleccion], SC[seleccion], r["B"][seleccion]
     if tramos is None:
         tramos = [slice(0, T)]
     out = []
     kw = {}
     if MANO_ACCION:
         org = poses.get("origen")
-        kw = {"org": org[:T] if org is not None else None,
-              "mask": np.asarray(r["mask"][:T], bool),
-              "accion": _mascara_acciones(acciones, T)}
+        accion = _mascara_acciones(acciones, T)
+        kw = {"org": org[seleccion] if org is not None else None,
+              "mask": np.asarray(r["mask"][seleccion], bool),
+              "accion": accion[seleccion] if accion is not None else None}
     for lado in (0, 1):
         _d = {}
         try:
-            mano, _d = CL.mano_armada(KP[:T], SC[:T], r["B"][:T], r["W"], r["H"], lado, **kw)
+            mano, _d = CL.mano_armada(puntos, confianza, cajas, r["W"], r["H"], lado, **kw)
         except Exception:
             mano = None
         if mano is None:

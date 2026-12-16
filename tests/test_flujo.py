@@ -177,6 +177,32 @@ class Recuperacion(unittest.TestCase):
 
 
 class Planos(unittest.TestCase):
+    def test_referencias_corporales_excluyen_los_cuadros_descartados(self):
+        import cono_lib
+        import eventos_campana as eventos
+        import posicion
+
+        n = 60
+        mask = np.arange(n) >= 40
+        cajas = np.tile([.1, .2, .2, .8], (n, 2, 1))
+        cajas[~mask] = [.75, .2, .85, .8]
+        r = dict(B=cajas, pres=np.ones((n, 2), bool), mask=mask, W=640, H=480, T=n)
+        res = dict(_r=r, _Mk=np.tile(np.eye(3), (n, 1, 1)))
+        poses = dict(KP=np.zeros((n, 2, 308, 2)), SC=np.zeros((n, 2, 308)),
+                     origen=np.zeros((n, 2)))
+        poses["KP"][:, 0, 0, 0] = np.arange(n)
+        with patch.object(posicion, "MANO_ACCION", True), patch.object(
+                cono_lib, "mano_armada", return_value=(None, {})) as referencia:
+            eventos.eventos_por_tramo(res, None, 30, poses, None)
+            self.assertEqual(referencia.call_count, 2)
+            for llamada in referencia.call_args_list:
+                kp, sc, b = llamada.args[:3]
+                np.testing.assert_array_equal(b, cajas[mask])
+                np.testing.assert_array_equal(kp, poses["KP"][mask])
+                np.testing.assert_array_equal(sc, poses["SC"][mask])
+                np.testing.assert_array_equal(llamada.kwargs["org"], poses["origen"][mask])
+                np.testing.assert_array_equal(llamada.kwargs["mask"], mask[mask])
+
     def test_los_umbrales_del_clip_se_conservan_en_un_segundo_plano_corto(self):
         import cono_lib
         import eventos_campana as eventos
