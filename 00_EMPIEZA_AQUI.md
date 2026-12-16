@@ -1,12 +1,11 @@
-# FENCINGLY — empieza aquí
+# FencingLy · Flujo histórico de Windows
 
-> **LA CORRIDA FINAL (florete + campeonatos, 109.799 clips) está en
-> [`04_documentacion/PIPELINE_FINAL.md`](04_documentacion/PIPELINE_FINAL.md)**: qué hace, cómo se
-> lanza, para y reanuda (`01_extraccion/corrida_florete.py`), todas las pruebas y optimizaciones con
-> su resultado, y lo que falta por decidir. Lista y probada; **sin lanzar** hasta que el usuario lo diga.
+Para empezar con Colab, GPU o CPU, abre la **[guía de campañas](README.md)** o el
+**[cuaderno de Colab](FencingLy_Colab.ipynb)**. La guía actual usa `fencingly.py`.
 
-**Este es el ÚNICO proyecto.** Extracción de datos de clips de esgrima (florete primero) con
-YOLO11 + Sapiens 2 (308 puntos). El estado medido de hoy está en
+Las rutas, los trabajadores y las instrucciones siguientes corresponden al entorno de Windows
+de octubre de 2026. La [campaña de 109.799 clips](04_documentacion/PIPELINE_FINAL.md)
+se documentó con su propio lanzador. Los resultados de esa etapa están en
 [`04_documentacion/informes/ESTADO_2026-10-08.md`](04_documentacion/informes/ESTADO_2026-10-08.md).
 La bitácora completa de septiembre (6.900 líneas, con todas las medidas y retractaciones) está en
 [`04_documentacion/BITACORA_2026-09.md`](04_documentacion/BITACORA_2026-09.md).
@@ -17,7 +16,7 @@ La bitácora completa de septiembre (6.900 líneas, con todas las medidas y retr
 
 | qué | dónde | copia |
 |---|---|---|
-| código y documentación | este directorio | **GitHub privado** `EXCALOFRIO/FENCINGLY_PROYECTO` |
+| código y documentación | este directorio | `EXCALOFRIO/FENCINGLY_PROYECTO` |
 | resultados de la extracción (`poses_`, `revision_`, `lights_`, `zona_`, CSV de pista) | `01_extraccion/pruebas/` y `02_validacion/pista/` | **HF privado** `EXCALORIO/fencingly-extraccion`, cada 2 h (`respalda.py`) |
 | vídeos descargados | `D:\FENCINGLY_VIDEOS_RAW\_descargados` | el CDN de origen |
 | intérprete | `D:\FENCINGLY_PY\venv` | — (se reconstruye con `requirements-colab.txt`) |
@@ -84,5 +83,5 @@ Tabla completa, con el error medido de cada campo, en
     02_validacion/      verificaciones, anotaciones a mano, herramienta/ (verifica_*.py)
     03_datos/           catálogo, etiquetas, scouting, modelos pequeños
     04_documentacion/   informes fechados, bitácora
-    05_aparcado/        Colab y web, aparcados por decisión
+    05_aparcado/        versiones anteriores de Colab y web
     99_historico/       lo archivado (el pipeline RTMO del 08/10, copias viejas) — fuera de git

@@ -279,6 +279,35 @@ class Revisiones(unittest.TestCase):
 
 
 class Evidencia(unittest.TestCase):
+    def test_corte_en_la_ventana_previa_acota_serie_y_velocidad(self):
+        total, ancla = 100, 90
+        kp = np.ones((total, 2, 63, 2), np.float32)
+        cajas = np.tile([[0.1, 0.2, 0.3, 0.8], [0.7, 0.2, 0.9, 0.8]], (total, 1, 1))
+        # El recorte de vídeo ya arranca en el 53. Los cortes de las poses son absolutos.
+        cuadros = np.arange(53, ancla + 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            poses, luces, salida = [Path(tmp) / p for p in ("poses.npz", "luces.csv", "mov.npz")]
+            luces.write_text("canal,lado,cuadro_encendido,discordante\nroja,L,90,False\n")
+            for ultimo in (70, 85, 90):
+                with self.subTest(corte=ultimo):
+                    cortes = np.zeros(total, bool)
+                    cortes[[45, 64, ultimo, 95]] = True
+                    np.savez(poses, T=total, H=100, fps=25, KP=kp, SC=np.ones(kp.shape[:-1]),
+                             pres=np.ones((total, 2), bool), origen=np.zeros((total, 2)),
+                             mask=np.ones(total, bool), B=cajas, cortes=cortes)
+                    with patch.object(E, "plano_previo", return_value=(53, cuadros)), patch(
+                            "luces_v2.video.estimate_pan", return_value=np.zeros(13)) as pan:
+                        E.extraer("demo", poses, luces, salida)
+                    with np.load(salida) as z:
+                        self.assertEqual(z["desde"], ultimo)
+                        np.testing.assert_array_equal(z["serie"][:, :, -1],
+                                                      np.tile(np.arange(40, 90) >= ultimo, (2, 1)))
+                        self.assertEqual(bool(z["hay_velocidad"]), ultimo == 70)
+                    if ultimo == 70:
+                        np.testing.assert_array_equal(pan.call_args.args[0], np.arange(78, 91))
+                    else:
+                        pan.assert_not_called()
+
     def test_mano_oculta_conserva_tronco_y_pies(self):
         kp = np.ones((50, 2, 63, 2), np.float32)
         kp[:, :, E.TOBILLOS[0], 0] += 50
