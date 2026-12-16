@@ -50,8 +50,8 @@ movimiento: en 0,15 s ni una flecha (~5-6 m/s) recorre eso respecto a su propia 
 V_MAX = 8.0
 """m/s entre dos cuadros medidos seguidos. La flecha llega a ~5-6 m/s; por encima de 8 es un salto."""
 VELOCIDAD_SIMULTANEA = os.environ.get("FENCINGLY_SCOUT_VELOCIDAD") == "simultanea"
-"""Experimento de CPU. FENCINGLY_SCOUT_VELOCIDAD=simultanea evalúa los saltos de una pasada
-con las mismas posiciones de partida. Pendiente de repetir la validación con series reales."""
+"""La campaña usa simultanea para evaluar todos los saltos con las posiciones de partida.
+El director histórico conserva el orden original para reproducir sus informes."""
 CRUCE_M = 0.5
 """El de la derecha mas de medio metro a la izquierda del de la izquierda: identidad o homografia mal."""
 HUECO_MAX_S = 0.5
@@ -64,6 +64,14 @@ ESTADO_NADA, ESTADO_MEDIDO, ESTADO_INTERP = -1, 0, 1
 MOTIVOS = ("sin_h", "sin_pies", "fuera", "salto", "velocidad", "cruce")
 
 
+def homografias_validas(H, conf, min_conf):
+    """Una confianza alta requiere también una homografía finita e invertible."""
+    H = np.asarray(H, np.float64)
+    validas = np.isfinite(H).all(axis=(1, 2)) & np.isfinite(conf) & (conf >= min_conf)
+    validas[validas] = np.linalg.matrix_rank(H[validas]) == 3
+    return validas
+
+
 def _proyecta(H, conf, pies, min_conf):
     """QUE DEVUELVE: xy (T, 2, 2) en metros y motivo (T, 2) de cada hueco (indice en MOTIVOS, -1 si hay)."""
     import pista_lineas as PL
@@ -71,8 +79,7 @@ def _proyecta(H, conf, pies, min_conf):
     xy = np.full((T, 2, 2), np.nan, np.float64)
     mot = np.full((T, 2), MOTIVOS.index("sin_h"), np.int8)
     H = np.asarray(H, np.float64)
-    hok = np.isfinite(H).all(axis=(1, 2)) & np.isfinite(conf) & (conf >= min_conf)
-    hok[hok] = np.linalg.matrix_rank(H[hok]) == 3
+    hok = homografias_validas(H, conf, min_conf)
 
     # perspectiveTransform devuelve (0, 0) si |w| <= FLT_EPSILON. Comprobar el
     # denominador con los mismos puntos float32 que to_m: el centro real sí es válido.
@@ -188,6 +195,27 @@ def _suaviza(x, fps):
     return out
 
 
+def tramos(util, cortes):
+    """Bloques contiguos con pareja y cámara compatibles."""
+    if not len(util):
+        return
+    inicio = util & ~np.r_[False, util[:-1]]
+    fin = util & ~np.r_[util[1:], False]
+    if cortes is not None:
+        inicio |= util & cortes
+        fin[:-1] |= util[:-1] & cortes[1:]
+    for a, b in zip(np.flatnonzero(inicio), np.flatnonzero(fin)):
+        yield slice(a, b + 1)
+
+
+def mediciones(H, conf, pies, min_conf, fps, util, cortes):
+    xy, mot = _proyecta(H, conf, pies, min_conf)
+    xy[~util] = np.nan
+    for tramo in tramos(util, cortes):
+        xy[tramo], mot[tramo] = _limpia(xy[tramo], mot[tramo], fps)
+    return xy, mot
+
+
 def posiciones(clip, trabajo=None):
     """QUE DEVUELVE: dict con la serie del clip, o None si no hay `pista_h_` (o no hay `poses_`)."""
     T_ = pathlib_(trabajo)
@@ -211,18 +239,16 @@ def posiciones(clip, trabajo=None):
     T = len(H)
     util = np.zeros(T, bool)
     util[:min(T, len(mask))] = mask[:T]
-    xy, mot = _proyecta(H, conf, pies, min_conf)
-    xy[~util] = np.nan
-    xy, mot = _limpia(xy, mot, fps)
+    xy, mot = mediciones(H, conf, pies, min_conf, fps, util, cortes)
     xy, estado = _rellena(xy, util, fps, cortes)
     mot[estado >= 0] = -1
-    xs = np.stack([_suaviza(xy[:, s, 0], fps) for s in (0, 1)], 1)
+    xs = np.full((T, 2), np.nan)
     vel = np.full_like(xs, np.nan)
     for s in (0, 1):
-        ok = np.isfinite(xs[:, s])
-        if ok.sum() >= 3:
-            g = np.gradient(np.where(ok, xs[:, s], np.nan)) * fps
-            vel[:, s] = np.where(ok, g, np.nan)
+        for tramo in tramos(estado[:, s] >= 0, cortes):
+            xs[tramo, s] = _suaviza(xy[tramo, s, 0], fps)
+            if tramo.stop - tramo.start >= 3:
+                vel[tramo, s] = np.gradient(xs[tramo, s]) * fps
     return {"clip": clip, "x": xy[..., 0].astype(np.float32), "y": xy[..., 1].astype(np.float32),
             "x_suave": xs.astype(np.float32), "vel": vel.astype(np.float32), "estado": estado,
             "motivo": mot, "conf_h": conf.astype(np.float32), "util": util, "fps": fps,

@@ -1974,7 +1974,7 @@ def aplica_puerta_evento(f, fps):
     return f
 
 
-def serie(ev, ap, clip, fps, poses=None, extra=None) -> list:
+def serie(ev, ap, clip, fps, poses=None, extra=None, radio=4) -> list:
     """QUE HACE: la SERIE TEMPORAL CONSULTABLE de eventos, una fila por evento y no por cuadro.
 
     *"poder saber la tercera marcha del tirador de la derecha y poder ubicarla en el mapa ese de la
@@ -2015,8 +2015,8 @@ def serie(ev, ap, clip, fps, poses=None, extra=None) -> list:
              "cuadro_inicio": k0, "cuadro_fin": k1, "cuadro_pico": int(e["cuadro"]),
              "t_inicio_s": round(k0 / fps, 3), "t_fin_s": round(k1 / fps, 3),
              "duracion_s": round((k1 - k0) / fps, 3),
-             "x_inicio_m": _r(_en(C, k0, lref, 0)), "x_fin_m": _r(_en(C, k1, lref, 0)),
-             "y_inicio_m": _r(_en(C, k0, lref, 1)), "y_fin_m": _r(_en(C, k1, lref, 1)),
+             "x_inicio_m": _r(_en(C, k0, lref, 0, radio)), "x_fin_m": _r(_en(C, k1, lref, 0, radio)),
+             "y_inicio_m": _r(_en(C, k0, lref, 1, radio)), "y_fin_m": _r(_en(C, k1, lref, 1, radio)),
              "magnitud_m": _r(e.get("magnitud_m", float("nan")), 4),
              "unidad_magnitud": e.get("unidad_magnitud", UNIDAD.get(tipo, "")),
              "velocidad_m_s": _r(e.get("v_ms", float("nan"))),

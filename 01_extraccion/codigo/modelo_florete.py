@@ -1,7 +1,7 @@
-"""Modelo experimental del lado al que se concedió el punto con dos luces de color.
+"""Clasificación experimental de fragmentos con dos luces de color.
 
 Entrena con ventanas cinemáticas históricas o con las secuencias de la campaña.
-La etiqueta del catálogo es el resultado del fragmento, no una anotación de prioridad.
+El catálogo supervisa el resultado. La prioridad requiere revisiones independientes.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ class Ejemplo:
     clip: str
     torneo: str
     x: np.ndarray
-    punto: int
+    lado: int
     inicio: int
 
 
@@ -74,33 +74,86 @@ def historico(man, excluidos):
                       INICIO.index(m.initiated) if m.initiated in INICIO else SIN_ETIQUETA)
 
 
-def secuencias(raiz, man, excluidos):
+def leer_revisiones(ruta):
+    """Etiquetas explícitas por vídeo. Una revisión dudosa nunca hereda el punto."""
+    with ruta.open(encoding="utf-8-sig") as f:
+        datos = json.load(f)
+    if (not isinstance(datos, dict) or datos.get("formato") != "fencingly.revisiones/1"
+            or datos.get("arma") != "foil" or not isinstance(datos.get("revisiones"), list)):
+        raise ValueError("Se necesita un archivo de revisiones de florete del visor")
+    revisiones = {}
+    videos = set()
+    for r in datos["revisiones"]:
+        if (not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"]
+                or not isinstance(r.get("sha256_video"), str) or len(r["sha256_video"]) != 64
+                or not isinstance(r.get("torneo"), str) or not r["torneo"].strip()
+                or type(r.get("ancla")) is not int or r["ancla"] < 1
+                or any(k not in r or r[k] not in (*LADOS, "neither", None)
+                       for k in ("inicio", "prioridad"))):
+            raise ValueError("Revisión incompleta o con valores incompatibles")
+        if r["id"] in revisiones or r["sha256_video"] in videos:
+            raise ValueError(f"Revisión o vídeo duplicado en {r['id']}")
+        videos.add(r["sha256_video"])
+        revisiones[r["id"]] = r
+    if not revisiones:
+        raise ValueError("El archivo de revisiones está vacío")
+    return revisiones
+
+
+def etiqueta_revision(r, datos, evidencia):
+    if (r["sha256_video"] != datos["sha256_video"] or r["ancla"] != evidencia["ancla"]
+            or (datos.get("torneo") and datos["torneo"] != r["torneo"])):
+        raise ValueError(f"Vídeo, torneo o ancla distintos en la revisión de {r['id']}")
+    inicio = (*LADOS, "neither").index(r["inicio"]) if r["inicio"] else SIN_ETIQUETA
+    prioridad = SIN_ETIQUETA
+    if evidencia["lectura"] == "dos" and r["prioridad"] in LADOS:
+        prioridad = LADOS.index(r["prioridad"])
+    return r["torneo"].strip().casefold(), prioridad, inicio
+
+
+def secuencias(raiz, man, excluidos, revisiones=None):
+    pendientes = set(revisiones or {})
     for d in campana.directorios(raiz):
-        datos = campana.leer(d)
-        if datos.get("fuente") != "catalogo" or d.name not in man.index:
-            excluidos["sin_catalogo"] += 1
+        if revisiones is not None and d.name not in revisiones:
             continue
-        if campana.completas(d, datos) <= campana.ETAPAS.index("luces"):
-            excluidos["sin_movimiento"] += 1
-            continue
-        e = EV.cargar(campana.archivo(d, "movimiento"))
+        pendientes.discard(d.name)
+        with FileLock(str(d / "sesion.lock"), timeout=30):
+            datos = campana.leer(d)
+            if revisiones is None and (datos.get("fuente") != "catalogo" or d.name not in man.index):
+                excluidos["sin_catalogo"] += 1
+                continue
+            if campana.completas(d, datos) <= campana.ETAPAS.index("luces"):
+                excluidos["sin_movimiento"] += 1
+                continue
+            e = EV.cargar(campana.archivo(d, "movimiento"))
+        if revisiones is not None:
+            torneo, lado, inicio = etiqueta_revision(revisiones[d.name], datos, e)
+        else:
+            m = man.loc[d.name]
+            torneo = m.torneo
+            lado = LADOS.index(m.touch) if e["lectura"] == "dos" and m.touch in LADOS else SIN_ETIQUETA
+            inicio = INICIO.index(m.initiated) if m.initiated in INICIO else SIN_ETIQUETA
         if not e["apta_serie"]:
             excluidos["cobertura_insuficiente"] += 1
             continue
-        m = man.loc[d.name]
-        punto = LADOS.index(m.touch) if e["lectura"] == "dos" and m.touch in LADOS else SIN_ETIQUETA
-        inicio = INICIO.index(m.initiated) if m.initiated in INICIO else SIN_ETIQUETA
-        if punto == inicio == SIN_ETIQUETA:
+        if lado == inicio == SIN_ETIQUETA:
             excluidos["sin_etiqueta_aplicable"] += 1
             continue
-        yield Ejemplo(d.name, m.torneo, e["serie"], punto, inicio)
+        yield Ejemplo(d.name, torneo, e["serie"], lado, inicio)
+    if pendientes:
+        raise ValueError(f"Revisiones de otra campaña o sin extraer: {sorted(pendientes)[:3]}")
 
 
-def ejemplos(raiz, tipo):
+def ejemplos(raiz, tipo, revisiones=None):
+    excluidos = Counter()
+    if revisiones is not None:
+        if tipo != "serie":
+            raise ValueError("--revisiones requiere --tipo serie")
+        filas = secuencias(raiz, None, excluidos, leer_revisiones(revisiones))
+        return sorted(filas, key=lambda r: r.clip), dict(excluidos)
     man = catalogo.manifiesto()
     man = man.loc[(man.weapon == "foil") & (man.status == "valid") & (man.torneo != "")]
     man = man.set_index("clip_id", verify_integrity=True)
-    excluidos = Counter()
     filas = historico(man, excluidos) if tipo == "ventana" else secuencias(raiz, man, excluidos)
     return sorted(filas, key=lambda r: r.clip), dict(excluidos)
 
@@ -140,10 +193,12 @@ class Modelo(nn.Module):
         return self.punto(z).squeeze(-1), inicio
 
 
-def huella(filas, tipo):
+def huella(filas, tipo, objetivo="punto"):
     h = hashlib.sha256(f"{VERSION}/{tipo}/{SEMILLA}".encode())
+    if objetivo != "punto":
+        h.update(objetivo.encode())
     for f in filas:
-        h.update(json.dumps([f.clip, f.torneo, f.punto, f.inicio]).encode())
+        h.update(json.dumps([f.clip, f.torneo, f.lado, f.inicio]).encode())
         h.update(f.x.astype("<f4").tobytes())
     return h.hexdigest()
 
@@ -155,13 +210,13 @@ def grupos(filas):
     return indices
 
 
-def reparto(filas, indices):
+def reparto(filas, indices, campo):
     salida = {}
     for g, ids in indices.items():
         salida[g] = {
             "torneos": sorted({filas[i].torneo for i in ids}),
             "clips": len(ids),
-            "puntos": sum(filas[i].punto >= 0 for i in ids),
+            campo: sum(filas[i].lado >= 0 for i in ids),
             "inicios": sum(filas[i].inicio >= 0 for i in ids),
         }
     return salida
@@ -235,10 +290,10 @@ def salidas(modelo, x, indices, cabeza=0, espejo=False):
 
 
 @torch.no_grad()
-def evaluar(modelo, x, y, inicio, indices, filas):
+def evaluar(modelo, x, y, inicio, indices, filas, objetivo):
     modelo.eval()
-    val = [i for i in indices["validacion"] if filas[i].punto >= 0]
-    test = [i for i in indices["prueba"] if filas[i].punto >= 0]
+    val = [i for i in indices["validacion"] if filas[i].lado >= 0]
+    test = [i for i in indices["prueba"] if filas[i].lado >= 0]
     logval = salidas(modelo, x, val)
     temperatura = calibrar(logval, y[val])
     validacion = metricas((logval / temperatura).softmax(-1), y[val])
@@ -253,8 +308,9 @@ def evaluar(modelo, x, y, inicio, indices, filas):
     mayoritaria = train[train >= 0].bincount(minlength=2).argmax()
     m["base_mayoritaria"] = acierto(mayoritaria, y[test])
     an = (inicio[test] == 0) | (inicio[test] == 1)
+    base_inicio = "gana_quien_inicia" if objetivo == "punto" else "prioridad_de_quien_inicia"
     m["inicio_anotado"] = {
-        "n": int(an.sum()), "gana_quien_inicia": acierto(inicio[test][an], y[test][an]),
+        "n": int(an.sum()), base_inicio: acierto(inicio[test][an], y[test][an]),
         "modelo_mismos_clips": acierto(prueba.argmax(1)[an], y[test][an]),
     }
     ini_test = [i for i in indices["prueba"] if filas[i].inicio >= 0]
@@ -273,12 +329,13 @@ def guardar(destino, contenido):
     tmp.replace(destino)
 
 
-def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None):
+def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None, objetivo="punto"):
     indices = grupos(filas)
-    resumen = reparto(filas, indices)
+    campo = "puntos" if objetivo == "punto" else "prioridades"
+    resumen = reparto(filas, indices, campo)
     print(json.dumps(resumen, ensure_ascii=False))
-    if any(not r["puntos"] for r in resumen.values()) or len({
-        filas[i].punto for i in indices["entrenamiento"] if filas[i].punto >= 0
+    if any(not r[campo] for r in resumen.values()) or len({
+        filas[i].lado for i in indices["entrenamiento"] if filas[i].lado >= 0
     }) != 2:
         raise ValueError("Faltan ejemplos de dos luces por torneo o un lado en entrenamiento. "
                          "Amplía la campaña de florete y vuelve a ejecutar.")
@@ -286,7 +343,7 @@ def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None):
     torch.manual_seed(SEMILLA)
     modelo = Modelo(tipo).to(dispositivo)
     optimizador = torch.optim.AdamW(modelo.parameters(), lr=0.003)
-    firma = huella(filas, tipo)
+    firma = huella(filas, tipo, objetivo)
     checkpoint = destino / "checkpoint.pt"
     mejor, arranque, elegida = math.inf, 0, 0
     if checkpoint.exists():
@@ -299,9 +356,9 @@ def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None):
         mejor, elegida, pesos = anterior["perdida"], anterior["elegida"], anterior["mejor"]
         print(f"Checkpoint en la época {arranque}", flush=True)
     x = torch.tensor(np.stack([f.x for f in filas]), device=dispositivo)
-    y = torch.tensor([f.punto for f in filas], device=dispositivo)
+    y = torch.tensor([f.lado for f in filas], device=dispositivo)
     inicio = torch.tensor([f.inicio for f in filas], device=dispositivo)
-    val = [i for i in indices["validacion"] if filas[i].punto >= 0]
+    val = [i for i in indices["validacion"] if filas[i].lado >= 0]
     for epoca in range(arranque + 1, epocas + 1):
         if pausa is not None and pausa.exists():
             print(f"Pausa solicitada antes de la época {epoca}. Quita PARAR para continuar.")
@@ -322,8 +379,8 @@ def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None):
     modelo.load_state_dict(pesos)
     informe = {"version": VERSION, "tipo": tipo, "huella": firma, "semilla": SEMILLA,
                "epocas": max(arranque, epocas), "epoca_elegida": elegida,
-               "reparto": resumen, "excluidos": excluidos,
-               **evaluar(modelo, x, y, inicio, indices, filas)}
+               "objetivo": objetivo, "reparto": resumen, "excluidos": excluidos,
+               **evaluar(modelo, x, y, inicio, indices, filas, objetivo)}
     guardar(destino / "modelo.pt", {"pesos": pesos, "informe": informe})
     campana.escribe_json(destino / "informe.json", informe)
     print(json.dumps(informe, ensure_ascii=False, indent=2))
@@ -331,14 +388,17 @@ def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None):
 
 
 def entrenar(args):
-    destino = args.trabajo / "modelos" / (args.nombre or args.tipo)
+    objetivo = "prioridad" if args.revisiones else "punto"
+    destino = args.trabajo / "modelos" / (args.nombre or ("prioridad" if args.revisiones else args.tipo))
     destino.mkdir(exist_ok=True, parents=True)
     torch.set_num_threads(2)
     with FileLock(str(destino / "sesion.lock"), timeout=0):
-        filas, excluidos = ejemplos(args.trabajo, args.tipo)
         try:
-            ajustar(filas, args.tipo, destino, args.epocas, excluidos, args.trabajo / "PARAR")
-        except ValueError as exc:
+            filas, excluidos = ejemplos(args.trabajo, args.tipo, args.revisiones)
+            informe = ajustar(filas, args.tipo, destino, args.epocas, excluidos,
+                              args.trabajo / "PARAR", objetivo)
+            return 2 if informe is None else 0
+        except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from exc
 
 
@@ -349,7 +409,10 @@ def cargar(raiz, nombre):
         raise SystemExit(f"No existe el modelo {nombre}. Ejecuta entrenar primero.")
     paquete = torch.load(ruta, map_location="cpu", weights_only=True)
     inf = paquete["informe"]
+    inf.setdefault("objetivo", "punto")
     if (inf.get("version") != VERSION or inf.get("tipo") not in ("ventana", "serie")
+            or inf["objetivo"] not in ("punto", "prioridad")
+            or (inf["objetivo"] == "prioridad" and inf["tipo"] != "serie")
             or inf.get("umbral") != UMBRAL or not 0 < inf["temperatura"] < math.inf
             or inf["habilitado"] != habilitado(inf["validacion"])):
         raise ValueError("Versión o calibración incompatible. Vuelve a entrenar el modelo.")
@@ -363,7 +426,8 @@ def cargar(raiz, nombre):
 def estimar(evidencia, predictor=None):
     """Una sola luz se describe como señal, sin asignar un lado por orden o velocidad."""
     lectura = evidencia["lectura"]
-    salida = {"lado": None, "confianza": None}
+    salida = {"lado": None, "confianza": None,
+              "objetivo": predictor[1].get("objetivo", "punto") if predictor else None}
     if lectura != "dos":
         motivo = "una_luz" if lectura in LADOS else lectura
         return {**salida, "motivo": motivo}

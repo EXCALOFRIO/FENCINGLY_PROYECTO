@@ -47,6 +47,48 @@ class Marcas(unittest.TestCase):
         _, estado = SV._rellena(xy, np.ones(5, bool), 30., np.arange(5) == 2)
         self.assertEqual(estado[:, 0].tolist(), [0, -1, 0, 1, 0])
 
+    def test_dos_marcas_no_cambian_la_escala_central(self):
+        cfg = {**Z.CFG_PISTA, "marcas_centrales": True}
+        feats = [PL.FrameFeat(np.empty((0, 4)), np.eye(3), False, 20) for _ in range(4)]
+        parcial = PL.FrameObs(trans=[self.marcas[0], self.marcas[1] + [20, 0]], polarity=[1, 1])
+        with patch.object(PL, "observe", side_effect=[self.obs] * 3 + [parcial]):
+            cal = PL.calibrate(feats, [self.pies] * 4, [self.altura] * 4, cfg, (640, 480))
+        self.assertEqual(cal["method"][3], "propagated")
+        self.assertLess(cal["conf"][3], cal["conf"][2])
+        np.testing.assert_allclose(cal["H"][3], cal["H"][2], atol=1e-6)
+
+    def test_dos_marcas_confirman_solo_un_paneo_pequeno_y_uniforme(self):
+        H = PL.hipotesis_central(self.obs, self.pies, self.altura, Z.CFG_PISTA)[0][1]
+        lineas = np.array(self.marcas[:2]) + [10, 0]
+        ajustada = PL.confirma_desplazamiento(H, lineas, [-2, 0])
+        np.testing.assert_allclose(PL.to_m(ajustada, self.pies + [10, 0]),
+                                   PL.to_m(H, self.pies), atol=1e-6)
+        np.testing.assert_array_equal(ajustada[1:], H[1:])
+        self.assertIsNone(PL.confirma_desplazamiento(H, lineas + [8, 0], [-2, 0]))
+        self.assertIsNone(PL.confirma_desplazamiento(H, lineas, [-5, -2]))
+        lineas[1, 1, 0] -= 15
+        self.assertIsNone(PL.confirma_desplazamiento(H, lineas, [-2, 0]))
+
+    def test_sin_contaminar_ventana_o_velocidad_al_cambiar_de_plano(self):
+        cortes = np.arange(12) == 6
+        util = np.ones(12, bool)
+        cal = {"cortes": cortes, "H": np.tile(np.eye(3), (12, 1, 1)), "conf": np.ones(12)}
+        self.assertEqual(Z._ventana(cal, 6, 30), [6, 7])
+        self.assertNotIn(6, Z._ventana(cal, 5, 30))
+        pies = np.tile([[-1., 0.], [1., 0.]], (12, 1, 1))
+        pies[6:, :, 0] += 4
+        xy, _ = SV.mediciones(cal["H"], cal["conf"], pies, 0.35, 30, util, cortes)
+        np.testing.assert_array_equal(xy, pies)
+        util[7] = False
+        self.assertEqual(list(SV.tramos(util, cortes)), [slice(0, 6), slice(6, 7), slice(8, 12)])
+
+    def test_estabiliza_cada_plano_en_su_primer_cuadro(self):
+        paneo = np.array([[1., 0., 7.], [0., 1., -2.], [0., 0., 1.]])
+        feats = [PL.FrameFeat(np.empty((0, 4)), paneo, False, 25) for _ in range(4)]
+        m = PL.estabilizacion(feats, [True, False, False, True])
+        np.testing.assert_allclose(m[2] @ paneo @ paneo, np.eye(3))
+        np.testing.assert_allclose(m[3], np.eye(3))
+
 
 if __name__ == "__main__":
     unittest.main()

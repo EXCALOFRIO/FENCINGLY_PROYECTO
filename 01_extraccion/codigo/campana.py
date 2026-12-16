@@ -32,7 +32,7 @@ SALIDAS = {
 ETAPAS = tuple(SALIDAS)
 # La versión del estado describe su estructura. Cada etapa tiene además su
 # propia revisión de cálculo, para conservar las detecciones y las poses caras.
-REVISION = {"luces": 2, "pista": 3, "eventos": 2}
+REVISION = {"luces": 3, "pista": 6, "eventos": 3}
 NPZ = {"revision", "detx", "poses", "pista_h", "scout", "movimiento"}
 
 
@@ -57,13 +57,17 @@ def entorno():
     return versiones
 
 
-def escribe_json(p, datos):
+def prepara_json(p, datos):
     p.parent.mkdir(exist_ok=True, parents=True)
     temporal = p.with_name(p.name + ".part")
     with temporal.open("w", encoding="utf-8") as f:
         json.dump(datos, f, ensure_ascii=False, allow_nan=False, indent=2)
         f.write("\n")
-    temporal.replace(p)
+    return temporal
+
+
+def escribe_json(p, datos):
+    prepara_json(p, datos).replace(p)
 
 
 def carpeta(raiz, clip):
@@ -309,8 +313,21 @@ def procesar(d, torneo, propio, args):
             inicio = 0
         if inicio >= fin:
             return "omitidos"
-        video = preparar_video(clip, torneo, propio, args.descargar)
-        huella = sha256(video)
+        # Un corte al escribir los eventos solo requiere los datos de las etapas previas.
+        if inicio == ETAPAS.index("eventos") and datos.get("sha256_video"):
+            video = None
+            huella = datos["sha256_video"]
+        else:
+            video = preparar_video(clip, torneo, propio, args.descargar)
+            huella = sha256(video)
+            if not propio and video.parent == RU.DESCARGAS and args.conservar_videos:
+                destino = args.trabajo / "videos" / video.name
+                destino.parent.mkdir(parents=True, exist_ok=True)
+                copia = destino.with_suffix(".mp4.part")
+                shutil.copyfile(video, copia)
+                if sha256(copia) != huella:
+                    raise OSError("Copia incompleta del MP4")
+                copia.replace(destino)
         if datos.get("sha256_video") != huella:
             inicio = 0
         anteriores = {k: datos["etapas"][k] for k in ETAPAS[:inicio]}
@@ -320,7 +337,7 @@ def procesar(d, torneo, propio, args):
         for info in anteriores.values():
             for clave in info["archivos"]:
                 shutil.copyfile(archivo(d, clave), local(clip, clave))
-        ctx = {"video": str(video), "torneo": torneo}
+        ctx = {"video": str(video) if video else None, "torneo": torneo}
         dispositivo = RU.dispositivo()
         for etapa in ETAPAS[inicio:fin]:
             if (args.trabajo / "PARAR").exists():

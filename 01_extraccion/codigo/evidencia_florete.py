@@ -92,34 +92,46 @@ def secuencia(kp, sc, origen, mask, alto, fps, ancla):
     return salida
 
 
-def velocidades(video, cajas, observado, fps, ancla):
-    """Centro de la caja compensado por paneo en el último medio segundo, en anchos/s."""
+def plano_previo(video, fps, ancla):
+    """Último plano de la ventana temporal, incluida la referencia de las luces."""
     import cv2
-    from luces_v2.video import estimate_pan
+    from luces_v2.video import detect_cuts
 
     if ancla is None:
+        return None, None
+    inicio = max(0, ancla - round(PASOS * fps / HZ))
+    cap = cv2.VideoCapture(str(video))
+    cuadros = []
+    try:
+        if inicio and not cap.set(cv2.CAP_PROP_POS_FRAMES, inicio):
+            raise OSError("No se pudo situar el vídeo en la ventana previa")
+        for _ in range(inicio, ancla + 1):
+            ok, frame = cap.read()
+            if not ok:
+                raise OSError("Vídeo incompleto en la ventana previa")
+            cuadros.append(cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA))
+    finally:
+        cap.release()
+    cuadros = np.asarray(cuadros)
+    cortes = detect_cuts(cuadros)
+    ultimo = int(cortes[-1]) if len(cortes) else 0
+    return inicio + ultimo, cuadros[ultimo:]
+
+
+def velocidades(cuadros, cajas, observado, fps, ancla):
+    """Centro de caja compensado por paneo en el último medio segundo, en anchos/s."""
+    from luces_v2.video import estimate_pan
+
+    n = round(VENTANA_S * fps)
+    if ancla is None or n < 2 or len(cuadros) <= n:
         return None
-    inicio = ancla - round(VENTANA_S * fps)
-    if inicio < 0 or ancla - inicio < 2:
-        return None
+    inicio = ancla - n
     if not observado[[inicio, ancla]].all() or observado[inicio:ancla + 1].mean(axis=0).min() < 0.8:
         return None
     x = cajas[[inicio, ancla]][..., [0, 2]].mean(axis=-1)
     if not np.isfinite(x).all() or (x[:, 0] >= x[:, 1]).any():
         return None
-    cap = cv2.VideoCapture(str(video))
-    cuadros = []
-    try:
-        if inicio and not cap.set(cv2.CAP_PROP_POS_FRAMES, inicio):
-            return None
-        for _ in range(inicio, ancla + 1):
-            ok, frame = cap.read()
-            if not ok:
-                return None
-            cuadros.append(cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA))
-    finally:
-        cap.release()
-    pan = estimate_pan(np.asarray(cuadros), scale=1.0)
+    pan = estimate_pan(cuadros[-n-1:], scale=1.0)
     return SIGNO * (x[1] - x[0] + pan[-1] / 480) * fps / (ancla - inicio)
 
 
@@ -137,14 +149,19 @@ def extraer(video, poses, luces_csv, salida):
     with np.load(poses, allow_pickle=False) as z:
         fps, total = float(z["fps"]), int(z["T"])
         lectura, ancla, desfase = luces(filas, fps, total)
-        mask, origen, cajas = z["mask"], z["origen"], z["B"]
+        desde, cuadros = plano_previo(video, fps, ancla)
+        mask, origen, cajas = z["mask"].astype(bool), z["origen"], z["B"]
+        if desde is not None:
+            mask[:desde] = False
+        origen[(~z["pres"].astype(bool)) & np.isin(origen, (0, 3))] = -1
         alto = (cajas[..., 3] - cajas[..., 1]) * int(z["H"])
         serie = secuencia(z["KP"], z["SC"], origen, mask, alto, fps, ancla)
     observado = mask[:, None] & np.isin(origen, (0, 3))
-    v = velocidades(video, cajas, observado, fps, ancla)
+    v = velocidades(cuadros, cajas, observado, fps, ancla)
     with salida.open("wb") as f:
         np.savez_compressed(f, serie=serie, ventana=ventana(v, desfase), hay_velocidad=v is not None,
-                            lectura=lectura, ancla=-1 if ancla is None else ancla, fps=fps)
+                            lectura=lectura, ancla=-1 if ancla is None else ancla, fps=fps,
+                            desde=-1 if desde is None else desde)
 
 
 def cargar(p):
@@ -155,8 +172,11 @@ def cargar(p):
         lectura = str(z["lectura"])
         if (serie.shape != (2, PASOS, len(CANALES)) or v.shape != (2, 2)
                 or lectura not in ("sin_luces", "ambiguas", "left", "right", "dos")
+                or (lectura in ("left", "right", "dos")) != (ancla > 0)
                 or not np.isin(serie[..., -2:], (0, 1)).all()
-                or np.any(serie[..., -2] > serie[..., -1])):
+                or np.any(serie[..., -2] > serie[..., -1])
+                or np.any(serie[serie[..., -1] == 0] != 0)
+                or np.any(serie[..., 2:4][serie[..., -2] == 0] != 0)):
             raise ValueError(f"Formato temporal incompatible en {p.name}")
         ambos = serie[..., -1].min(axis=0)
         cobertura = ambos.mean()

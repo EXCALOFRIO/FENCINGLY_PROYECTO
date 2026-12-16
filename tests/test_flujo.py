@@ -13,6 +13,7 @@ import torch
 import fencingly  # añade los módulos del proyecto hasta en el lanzador de unittest
 import campana as C
 import evidencia_florete as E
+import informe_campana as I
 import modelo_florete as M
 import rutas as R
 
@@ -26,7 +27,7 @@ class Recuperacion(unittest.TestCase):
         self.d.mkdir(parents=True)
         self.video = self.raiz / "prueba.mp4"
         self.video.write_bytes(b"video")
-        self.args = SimpleNamespace(hasta="eventos", trabajo=self.raiz, descargar=False)
+        self.args = SimpleNamespace(hasta="eventos", trabajo=self.raiz, descargar=False, conservar_videos=False)
         for mock in (
             patch.multiple(R, TRABAJO=self.raiz, PISTA=self.raiz, DESCARGAS=self.raiz / "videos"),
             patch.object(R, "dispositivo", return_value="cpu"),
@@ -94,6 +95,82 @@ class Recuperacion(unittest.TestCase):
         for clip in ("../video", "a\\b", "", ".."):
             with self.assertRaises(ValueError):
                 C.carpeta(self.raiz, clip)
+
+    def test_reanudar_en_eventos_sin_descarga(self):
+        self.args.hasta = "pista"
+        with patch.object(C, "ejecutar", side_effect=self.simula):
+            self.assertEqual(self.corre(), "procesados")
+            self.args.hasta = "eventos"
+            with patch.object(R, "video", return_value=None), patch.object(C, "preparar_video") as prepara:
+                self.assertEqual(self.corre(), "procesados")
+                prepara.assert_not_called()
+
+    def test_copia_de_revision_conserva_el_mp4_al_limpiar(self):
+        R.DESCARGAS.mkdir()
+        temporal = R.DESCARGAS / f"{self.d.name}.mp4"
+        temporal.write_bytes(b"video")
+        self.args.conservar_videos = True
+        with patch.object(C, "ejecutar", side_effect=self.simula), patch.object(
+                C, "preparar_video", return_value=temporal), patch.object(R, "DESCARGAS", temporal.parent):
+            self.args.trabajo = self.raiz / "persistente"
+            self.assertEqual(self.corre(), "procesados")
+        self.assertFalse(temporal.exists())
+        self.assertEqual((self.args.trabajo / "videos" / temporal.name).read_bytes(), b"video")
+
+
+class Informe(unittest.TestCase):
+    def test_lee_modelo_v1_con_tasas_y_sin_aceptados(self):
+        tasas = {"n": 441, "acierto": 293 / 441, "aceptados": 108, "acierto_aceptados": 84 / 108}
+        cuentas = {"n": 441, "aciertos": 293, "aceptados": 108, "aciertos_aceptados": 84}
+        self.assertEqual(I.resumen_prueba(tasas), cuentas)
+        self.assertEqual(I.resumen_prueba(cuentas), cuentas)
+        tasas.update(aceptados=0, acierto_aceptados=None)
+        self.assertEqual(I.resumen_prueba(tasas)["aciertos_aceptados"], 0)
+
+
+class Revisiones(unittest.TestCase):
+    def test_prioridad_explicita_independiente_del_punto(self):
+        datos = {"sha256_video": "1" * 64, "torneo": "parisfoil2022"}
+        e = {"lectura": "dos", "ancla": 105}
+        r = {**datos, "id": "prueba", "ancla": 105, "inicio": "neither", "prioridad": "left"}
+        self.assertEqual(M.etiqueta_revision(r, datos, e), ("parisfoil2022", 0, 2))
+        for etiqueta in (None, "neither"):
+            self.assertEqual(M.etiqueta_revision(dict(r, prioridad=etiqueta), datos, e)[1], M.SIN_ETIQUETA)
+        self.assertEqual(M.etiqueta_revision(r, datos, dict(e, lectura="left"))[1], M.SIN_ETIQUETA)
+        for cambio in ({"sha256_video": "0" * 64}, {"torneo": "otro"}, {"ancla": 106}):
+            with self.assertRaises(ValueError):
+                M.etiqueta_revision({**r, **cambio}, datos, e)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "revisiones.json"
+            paquete = {"formato": "fencingly.revisiones/1", "arma": "foil", "revisiones": [r]}
+            C.escribe_json(p, paquete)
+            self.assertEqual(M.leer_revisiones(p), {"prueba": r})
+            for error in ([r, dict(r, id="otro")], [dict(r, prioridad=True)], [dict(r, ancla=True)]):
+                C.escribe_json(p, dict(paquete, revisiones=error))
+                with self.assertRaises(ValueError):
+                    M.leer_revisiones(p)
+
+    def test_entrena_serie_separando_el_objetivo_y_los_torneos(self):
+        torch.set_num_threads(1)
+        rng = np.random.default_rng(12)
+        torneos = ["anaheimfoil2019", "bonnfoil2022", "parisfoil2022"]
+        x = rng.normal(size=(12, 2, E.PASOS, len(E.CANALES))).astype(np.float32)
+        x[..., -2:] = 1
+        filas = [M.Ejemplo(str(i), t, x[i], i % 2, i % 3) for i, t in enumerate(torneos * 4)]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(R, "dispositivo", return_value="cpu"):
+            p = Path(tmp) / "modelos" / "revision"
+            p.mkdir(parents=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                M.ajustar(filas, "serie", p, 1, {}, objetivo="prioridad")
+                info = M.ajustar(filas, "serie", p, 2, {}, objetivo="prioridad")
+                with self.assertRaisesRegex(ValueError, "cambiado"):
+                    M.ajustar(filas, "serie", p, 3, {})
+            self.assertEqual(info["reparto"]["prueba"]["prioridades"], 4)
+            predictor = M.cargar(Path(tmp), "revision")
+            r = M.estimar({"lectura": "dos"}, predictor)
+            self.assertEqual(r["objetivo"], "prioridad")
+            self.assertEqual(r["motivo"], "validacion_insuficiente")
+            self.assertIsNone(r["lado"])
 
 
 class Evidencia(unittest.TestCase):

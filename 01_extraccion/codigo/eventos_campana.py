@@ -60,22 +60,24 @@ def procesa(clip):
         fisica = posicion.controles_fisicos(ap, medidos.all(1), CFG_PISTA["width_m"], centrada=True)
         ruido.update(fisica)
         # Los controles de movimiento no validan por sí solos la identidad de las marcas.
-        publicable = bool(fisica["pasa_fisica"] and fisica["fisica_completa"] and not ap["cruces"])
+        publicable = bool(via == "estricta" and fisica["pasa_fisica"]
+                         and fisica["fisica_completa"] and not ap["cruces"])
     eventos = [e for e in eventos if not cortes[e["inicio"] + 1:e["fin"] + 1].any()
                and r["mask"][e["inicio"]:e["fin"] + 1].all()]
     if ap is None and not eventos:
         return None
     extra = {"publicable": publicable, "via_pista": via, "sin_homografia": ap is None,
              "x_origen_m": 0.0 if ap is not None else None}
-    serie = posicion.serie(eventos, datos, clip, fps, poses, extra=extra)
+    serie = posicion.serie(eventos, datos, clip, fps, poses, extra=extra, radio=0)
     for fila in serie:
         lado = fila["lado"]
         tramo = slice(fila["cuadro_inicio"], fila["cuadro_fin"] + 1)
         fila["pista_medida"] = bool(ap is not None and lado >= 0 and medidos[tramo, lado].all())
-        if not fila["pista_medida"] or fila.get("fisica_evento") is False:
+        if not fila["pista_medida"] or not fila["pose_fiable"] or fila.get("fisica_evento") is False:
             fila["publicable"] = False
     # El origen ya lo fijó la calibración. No recentrar la pista en los tiradores.
     return grafica_pista.fila_posicion({
         "res": res, "ap": ap, "ev": eventos, "fps": fps, "ruido": ruido, "serie": serie,
         "ancla": {"fiable": None}, "publicable": publicable, "puerta_dos_lados": None,
+        "cuadros_utiles": int(r["mask"].sum()),
     }, clip)

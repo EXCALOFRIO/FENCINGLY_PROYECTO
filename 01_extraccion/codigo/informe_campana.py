@@ -40,57 +40,86 @@ def trayectoria(d, ancla):
         fps = float(z["fps"])
         mask, origen, cajas = z["mask"], z["origen"], z["B"]
         observado = mask[:, None] & np.isin(origen, (0, 3)) & z["pres"]
+        tipo = z["tipo"] if "tipo" in z else None
+    if tipo is None:
+        with np.load(C.archivo(d, "revision"), allow_pickle=False) as revision:
+            tipo = revision["tipo"]
+    origen[observado & (tipo == 3)] = 3
+    origen[~observado & np.isin(origen, (0, 3))] = -1
+    origen[~mask] = -1
     t = len(mask)
     centro = (cajas[..., 0] + cajas[..., 2]) * 50
     imagen = np.where(observado & (centro >= 0) & (centro <= 100), centro, np.nan)
     metros = np.full((t, 2), np.nan)
     estado = np.full((t, 2), -1, dtype=np.int8)
+    apoyo = np.full_like(estado, -1)
+    calibrada = np.zeros(t, bool)
+    cortes = []
     if "scout" in C.leer(d)["etapas"]["pista"]["archivos"]:
+        with np.load(C.archivo(d, "pista_h"), allow_pickle=False) as pista:
+            apoyo[:] = pista["apoyo_origen"]
+            import scouting_v2
+            calibrada = scouting_v2.homografias_validas(pista["H"], pista["conf"], pista["min_conf"]) & mask
+            cortes = np.flatnonzero(pista["cortes"]).tolist()
         with np.load(C.archivo(d, "scout"), allow_pickle=False) as z:
             n = len(z["x"])
             if n > t or not np.isclose(z["fps"], fps):
                 raise ValueError("La pista y las poses tienen cadencias o duraciones incompatibles")
             estado[:n], metros[:n] = z["estado"], z["x"]
         # En salidas antiguas el apoyo de una pose rellenada podía parecer medido.
-        estado[(estado == 0) & ~observado] = -1
+        medido = observado & np.isin(apoyo, (0, 3)) & calibrada[:, None]
+        estado[(estado == 0) & ~medido] = -1
         estado[~np.isfinite(metros) | ~mask[:, None]] = -1
         metros[estado == -1] = np.nan
     dobles = (estado == 0).all(1)
     sep = metros[dobles, 1] - metros[dobles, 0]
     pasos = set(range(0, t, max(1, round(fps / 8), math.ceil(t / 160))))
     pasos.add(t - 1)
+    pasos.update(cortes)
     if ancla is not None:
         pasos.add(ancla)
     serie = []
+    procedencia = []
     for k in sorted(pasos):
         serie.append([k, numero(imagen[k, 0], 2), numero(imagen[k, 1], 2),
                       numero(metros[k, 0]), numero(metros[k, 1]),
                       int(estado[k, 0]), int(estado[k, 1])])
+        procedencia.append([*origen[k].tolist(), *apoyo[k].tolist(), bool(calibrada[k])])
     return {
         "fps": fps, "cuadros": t, "utiles": int(mask.sum()),
         "poses_observadas": int(observado.all(1).sum()),
         "pista_medida": int(dobles.sum()),
         "separacion_m": numero(np.median(sep)) if len(sep) else None,
-        "serie": serie,
+        "pista_interpolada": int(((estado >= 0).all(1) & ~dobles).sum()),
+        "con_homografia": int(calibrada.sum()),
+        "serie": serie, "procedencia": procedencia, "cortes": cortes,
     }
 
 
-def eventos(d, etapas):
+def eventos(d, etapas, ancla, cortes):
     """Último movimiento de pies por lado con escala, posición y pose fiables."""
     if etapas["eventos"]["resultado"] == "sin_eventos":
-        return []
+        return [], {"sin_eventos": True}
     pc, = leer_csv(C.archivo(d, "posicion_clip"))
     serie = leer_csv(C.archivo(d, "serie_eventos"))
     salida = []
+    desde = max((k for k in cortes if ancla is not None and k <= ancla), default=0)
     for lado in (0, 1):
-        validos = [e for e in serie if e["lado"] == str(lado) and e["tipo"] in GESTOS
+        validos = [e for e in serie if ancla is not None and int(e["cuadro_fin"]) <= ancla
+                   and int(e["cuadro_inicio"]) >= desde
+                   and e["lado"] == str(lado) and e["tipo"] in GESTOS
                    and e["lado_valido"] == "True" and e["pose_fiable"] == "True"
                    and e["publicable"] == "True"]
         gesto = max(validos, key=lambda e: int(e["cuadro_inicio"]))["tipo"] if validos else None
         salida.append({"clip": d.name, "lado": lado, "s_utiles": float(pc["s_utiles"] or "nan"),
                        "escala_publicable": pc["publicable"] == "True",
                        "ultimo_gesto_pies": gesto if pc["publicable"] == "True" else None})
-    return salida
+    controles = {k: pc[k] == "True" if pc.get(k) in ("True", "False") else None
+                 for k in ("pasa_dpies", "pasa_transv", "pasa_fuera", "fisica_completa")}
+    controles["eventos"] = len(serie)
+    controles["eventos_medidos"] = sum(e.get("pista_medida") == "True" for e in serie)
+    controles["eventos_publicables"] = sum(e.get("publicable") == "True" for e in serie)
+    return salida, controles
 
 
 def detalle(d, datos, m, predictor):
@@ -100,8 +129,20 @@ def detalle(d, datos, m, predictor):
     pred = estimar(e, predictor)
     zona, = leer_csv(C.archivo(d, "zona"))
     resumen = trayectoria(d, e["ancla"])
+    encendidos = [None, None]
+    if e["ancla"] is not None:
+        for luz in leer_csv(C.archivo(d, "lights")):
+            if luz.get("lado") in ("L", "R"):
+                encendidos[int(luz["lado"] == "R")] = int(float(luz["cuadro_encendido"]))
+    gestos, controles = eventos(d, datos["etapas"], e["ancla"], resumen["cortes"])
     resumen.update(
         id=d.name, torneo=datos["torneo"], lectura=e["lectura"], ancla=e["ancla"],
+        sha256_video=datos["sha256_video"], controles=controles,
+        encendidos=encendidos, escala_publicable=bool(gestos and gestos[0]["escala_publicable"]),
+        zona_estimada=zona.get("zona") or None,
+        cuadro_zona=int(zona["cuadro_usado"]) if zona.get("cuadro_usado") else None,
+        modalidad=m.event_type if m is not None else None,
+        marcador=[None, None],
         fraccion_observada=round(e["cobertura"], 4),
         fraccion_manos=round(e["cobertura_manos"], 4), estimacion=pred,
         via_luz=zona.get("via_luz") or None, via_pista=zona.get("via_h") or None,
@@ -109,9 +150,10 @@ def detalle(d, datos, m, predictor):
     )
     if m is not None:
         resumen.update(tiradores=[m.fotl_name, m.fotr_name], punto=m.touch or None,
+                       marcador=[int(x) if pd.notna(x) else None for x in (m.left_score, m.right_score)],
                        inicio=m.initiated or None, zona_humana=m.strip_location or None,
                        grupo=particion(m.torneo) if predictor else None)
-    return resumen
+    return resumen, gestos
 
 
 def campana(raiz, man, predictor, limite, filtro):
@@ -139,11 +181,17 @@ def campana(raiz, man, predictor, limite, filtro):
             m = None if propio else indice.loc[d.name]
             if m is not None and m.torneo != datos["torneo"]:
                 raise ValueError(f"El torneo ha cambiado en el catálogo para {d.name}")
-            r = detalle(d, datos, m, predictor)
-            gestos.extend(eventos(d, datos["etapas"]))
-            medidas.append({"clip": d.name, "lectura": r["lectura"],
+            r, movimientos = detalle(d, datos, m, predictor)
+            gestos.extend(movimientos)
+            medidas.append({"clip": d.name, "lectura": r["lectura"], "ancla": r["ancla"],
+                            "via_luz": r["via_luz"], "via_pista": r["via_pista"],
+                            "fraccion_observada": r["fraccion_observada"],
+                            "fraccion_manos": r["fraccion_manos"], "cuadros_utiles": r["utiles"],
+                            "pista_interpolada": r["pista_interpolada"], "con_homografia": r["con_homografia"],
+                            "objetivo": r["estimacion"]["objetivo"],
                             "poses_observadas": r["poses_observadas"], "pista_medida": r["pista_medida"],
-                            "separacion_m": r["separacion_m"], "estimacion": r["estimacion"]["lado"],
+                            "separacion_m": r["separacion_m"] if r["escala_publicable"] else None,
+                            "estimacion": r["estimacion"]["lado"],
                             "motivo": r["estimacion"]["motivo"], "confianza": r["estimacion"]["confianza"]})
             if len(detalles) < limite:
                 detalles.append(r)
@@ -227,6 +275,26 @@ def seleccionar(man, torneo, tirador):
     return man.loc[valido]
 
 
+def resumen_prueba(prueba):
+    """Los primeros modelos v1 solo incluían la proporción de aciertos."""
+    resumen = {}
+    for total, proporcion, cuenta in (("n", "acierto", "aciertos"),
+                                     ("aceptados", "acierto_aceptados", "aciertos_aceptados")):
+        n = prueba[total]
+        resumen[total] = n
+        if cuenta in prueba:
+            resumen[cuenta] = prueba[cuenta]
+        elif n == 0:
+            resumen[cuenta] = 0
+        else:
+            # La versión original guardaba tasas sin redondear.
+            valor = n * prueba[proporcion]
+            if not 0 <= valor <= n or not math.isclose(valor, round(valor), abs_tol=1e-4):
+                raise ValueError(f"La tasa {proporcion} no corresponde al tamaño de la muestra")
+            resumen[cuenta] = round(valor)
+    return resumen
+
+
 def exportar(args):
     man = seleccionar(catalogo.manifiesto(), args.torneo, args.tirador)
     detalles, cuenta, modelo = [], {}, None
@@ -236,8 +304,8 @@ def exportar(args):
             import modelo_florete
             predictor = modelo_florete.cargar(args.trabajo, args.modelo)
             inf = predictor[1]
-            modelo = {k: inf[k] for k in ("tipo", "huella", "umbral", "habilitado")}
-            modelo["prueba"] = {k: inf["prueba"][k] for k in ("n", "aciertos", "aceptados", "aciertos_aceptados")}
+            modelo = {k: inf[k] for k in ("tipo", "objetivo", "huella", "umbral", "habilitado")}
+            modelo["prueba"] = resumen_prueba(inf["prueba"])
         filas, detalles, cuenta = campana(args.trabajo, man, predictor, args.max_detalles,
                                          bool(args.torneo or args.tirador))
     else:
@@ -260,17 +328,23 @@ def exportar(args):
     cuenta["sin_identidad"] = int((len(filas) - ti.clips.sum()) // 2)
     destino = args.trabajo / "informes" / args.fuente
     destino.mkdir(parents=True, exist_ok=True)
+    visor = {
+        "formato": FORMATO, "arma": "foil", "fuente": args.fuente, "estado": cuenta,
+        "modelo": modelo, "tiradores": json.loads(ti.to_json(orient="records")),
+        "asaltos": json.loads(asaltos.to_json(orient="records")), "clips": detalles,
+    }
     with FileLock(str(destino / "sesion.lock"), timeout=0):
+        # Comprobar todos los formatos antes de sustituir el informe previo.
+        archivos = []
         for nombre, df in (("clip_tirador", filas), ("tiradores", ti), ("asaltos", asaltos)):
             p = destino / (nombre + ".csv")
             tmp = p.with_suffix(".csv.part")
             df.to_csv(tmp, index=False)
+            archivos.append((tmp, p))
+        temporal = C.prepara_json(destino / "visor.json", visor)
+        for tmp, p in archivos:
             tmp.replace(p)
-        C.escribe_json(destino / "visor.json", {
-            "formato": FORMATO, "arma": "foil", "fuente": args.fuente, "estado": cuenta,
-            "modelo": modelo, "tiradores": json.loads(ti.to_json(orient="records")),
-            "asaltos": json.loads(asaltos.to_json(orient="records")), "clips": detalles,
-        })
+        temporal.replace(destino / "visor.json")
     print(destino, cuenta, len(ti), "tiradores,", len(detalles), "detalles")
     for r in detalles[:10]:
         print(r["id"], r["lectura"], r["estimacion"])

@@ -534,7 +534,7 @@ def fila_posicion(d, c):
     es lo que hace que la etapa 7 se pueda cablear de verdad.
     """
     ks = np.nonzero(d["res"]["_r"]["mask"])[0]
-    util = float(ks[-1] - ks[0] + 1) / d["fps"]
+    util = float(d.get("cuadros_utiles", ks[-1] - ks[0] + 1)) / d["fps"]
     npasos = sum(1 for e in d["ev"] if e["tipo"] in ("marcha", "romper"))
     """UN CLIP SIN HOMOGRAFIA NO TIENE `ap`, asi que todo lo que se derive de la posicion metrica
     va a `None` y NO a cero: `cruces_imposibles`, la deriva del anclaje y las tasas de pasos no se

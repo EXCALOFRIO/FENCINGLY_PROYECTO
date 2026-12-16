@@ -635,6 +635,19 @@ def identify(H_pred, obs: FrameObs, cfg):
     return lines_px, xs
 
 
+def confirma_desplazamiento(H, lineas, xs):
+    """Dos marcas centrales pueden corregir el paneo, pero no la perspectiva ni la escala."""
+    if len(xs) != 2 or not set(xs) <= {-2., 0., 2.}:
+        return None
+    dx = np.repeat(xs, 2) - to_m(H, lineas)[:, 0]
+    # Los cuatro extremos deben sugerir una misma traslación pequeña en metros.
+    if not np.isfinite(dx).all() or np.max(np.abs(dx)) > 0.15 or np.ptp(dx) > 0.10:
+        return None
+    corregida = H.copy()
+    corregida[0] += np.median(dx) * H[2]
+    return corregida
+
+
 def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg: dict, frame_wh,
               model_obs: list | None = None, model_priority: bool = False) -> dict:
     """Homografía imagen->pista por frame.
@@ -731,7 +744,11 @@ def calibrate(feats: list[FrameFeat], feet: np.ndarray, heights: np.ndarray, cfg
                         if Hm is not None and em < 4.0 and _H_disagreement(Hm, Hp, kpm, frame_wh) < 0.6:
                             cand_model = (Hm, min(0.95, 0.5 + 0.05 * nm), em, nm // 2, "model")
                         lp, xs = identify(Hp, obs[t], cfg)
-                        if len(lp) >= 2:
+                        if centrales and len(lp) == 2:
+                            corregida = confirma_desplazamiento(Hp, lp, xs)
+                            if corregida is not None:
+                                cand_lines = (corregida, max(c, 0.5), np.nan, 2, "translation")
+                        elif len(lp) >= 2:
                             Ho, eo = _H_from(lp, xs, W)
                             if Ho is not None and eo < 5.0 and _H_disagreement(Ho, Hp, kpm, frame_wh) < 0.8:
                                 cand_lines = (Ho, min(0.95, 0.45 + 0.12 * len(lp) - 0.03 * eo), eo, len(lp), "lines")

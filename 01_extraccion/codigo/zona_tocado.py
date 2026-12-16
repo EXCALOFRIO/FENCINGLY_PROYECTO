@@ -177,10 +177,16 @@ def cuadro_tocado(clip, video, torneo):
 
 
 def _ventana(cal, tf, fps):
-    if tf is None:
+    if tf is None or not 0 <= tf < len(cal["H"]):
         return []
     inicio = max(0, tf - int(VENTANA_S * fps))
     fin = min(len(cal["H"]), tf + 2)
+    if "cortes" in cal:
+        cortes = np.flatnonzero(cal["cortes"][inicio:tf + 1])
+        if len(cortes):
+            inicio += int(cortes[-1])
+        if cal["cortes"][tf + 1:fin].any():
+            fin = tf + 1
     return [t for t in range(inicio, fin)
             if np.isfinite(cal["H"][t]).all() and cal["conf"][t] >= CFG_PISTA["min_conf"]]
 
@@ -202,12 +208,15 @@ def analiza(clip, video, torneo=None, completa=False):
     if tipo is None and revision.is_file():
         with np.load(revision, allow_pickle=False) as z:
             tipo = z["tipo"] if "tipo" in z else None
-    tf, via = cuadro_tocado(clip, video, torneo)
     movimiento = RU.TRABAJO / f"movimiento_{clip}.npz"
     if completa and movimiento.is_file():
         # La campaña ya ha comprobado canales, discordancias y tiempos de encendido.
         from evidencia_florete import cargar
         tf = cargar(movimiento)["ancla"]
+        with (RU.TRABAJO / f"lights_{clip}.csv").open(encoding="utf-8") as fh:
+            via = next(csv.DictReader(fh), {}).get("via")
+    else:
+        tf, via = cuadro_tocado(clip, video, torneo)
     r.update(cuadro_tocado=tf, via_luz=via)
     if tf is None and not completa:
         r["motivo"] = "sin luz"
@@ -288,9 +297,15 @@ def analiza(clip, video, torneo=None, completa=False):
         r["s"] = round(time.perf_counter() - t0, 1)
         return r
     import scouting_v2
-    proyecciones, _ = scouting_v2._proyecta(Hs[cand], conf[cand], pies[cand], CFG_PISTA["min_conf"])
     if completa:
-        proyecciones[~medido[cand]] = np.nan
+        # Igual que el scout persistido. Un salto descartado por el filtro tampoco
+        # puede determinar la zona de la primera luz.
+        posiciones, _ = scouting_v2.mediciones(
+            r["_cal"]["H"], r["_cal"]["conf"], np.where(medido[..., None], pies, np.nan),
+            np.float32(CFG_PISTA["min_conf"]), fps, mask[:Tn], cal["cortes"])
+        proyecciones = posiciones[cand]
+    else:
+        proyecciones, _ = scouting_v2._proyecta(Hs[cand], conf[cand], pies[cand], CFG_PISTA["min_conf"])
     validos = np.isfinite(proyecciones[..., 0])
     disponibles = validos.all(axis=1) if completa else validos.any(axis=1)
     if not disponibles.any():

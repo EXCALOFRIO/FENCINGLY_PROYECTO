@@ -41,6 +41,8 @@ def argumentos():
     seleccion.add_argument("--video", type=Path, help="MP4 propio de florete, sin etiquetas del catálogo")
     extrae.add_argument("--videos", type=Path, help="raíz de los MP4 del catálogo ya descargados")
     extrae.add_argument("--descargar", action="store_true", help="descargar los MP4 que falten al temporal")
+    extrae.add_argument("--conservar-videos", action="store_true",
+                        help="guardar los MP4 de las nuevas descargas en trabajo/videos para revisarlos")
     extrae.add_argument("--max-nuevos", type=positivo, help="máximo de clips pendientes por sesión")
     extrae.add_argument("--modelo", type=nombre, help="mostrar la estimación por fragmento al procesar")
     extrae.add_argument("--hasta", choices=("pareja", "poses", "luces", "pista", "eventos"),
@@ -50,9 +52,11 @@ def argumentos():
                          help="500 ms históricos o secuencias de poses extraídas")
     entrena.add_argument("--epocas", type=positivo, default=30, help="total objetivo, incluidas las ya hechas")
     entrena.add_argument("--nombre", type=nombre, help="directorio del modelo dentro de la campaña")
+    entrena.add_argument("--revisiones", type=Path,
+                         help="JSON de revisiones del visor para entrenar prioridad con --tipo serie")
     informe = comandos.add_parser("exportar", help="generar perfiles CSV y el informe del visor web")
     informe.add_argument("--fuente", choices=("campana", "historico", "catalogo"), default="campana")
-    informe.add_argument("--modelo", type=nombre, help="estimar el lado del punto con el modelo entrenado")
+    informe.add_argument("--modelo", type=nombre, help="estimar el objetivo del modelo entrenado")
     informe.add_argument("--torneo", help="limitar el informe a un torneo")
     informe.add_argument("--tirador", help="limitar el informe a los duelos de un nombre del catálogo")
     informe.add_argument("--max-detalles", type=positivo, default=250,
@@ -109,6 +113,7 @@ def main():
             FENCINGLY_VIDEOS=str(videos.expanduser().resolve()),
             FENCINGLY_DESCARGAS=str(ruta / "videos"), SCRATCH=str(ruta / "scratch"),
             FENCINGLY_DEVICE=args.device, FENCINGLY_GUARDA_H="1", FENCINGLY_PISTA_REVISION="1",
+            FENCINGLY_SCOUT_VELOCIDAD="simultanea",
         )
         if args.accion == "comprobar":
             return comprobar(args.trabajo)
