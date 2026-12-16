@@ -348,6 +348,11 @@ SALTO_PIE_U = 0.75
 SALTO_PIE_HUECO = 8
 SALTO_PIE_ALTO, SALTO_PIE_PIE, SALTO_PIE_ALTO_SOLO = 1.5, 0.5, 2.0
 SALTO_PIE_VEC = 5
+SALTO_PIE_RIVAL = os.environ.get("FENCINGLY_SALTO_PIE") == "rival"
+"""Experimento de SALTOS_2026-10-09 §5. Con FENCINGLY_SALTO_PIE=rival se contrasta el salto
+con el otro deportista. El valor 1 conserva la prueba por longitud y el defecto sigue siendo 0."""
+RIVAL_MIN = 3
+"""Observaciones compartidas consecutivas que acreditan una pareja compatible."""
 
 
 def _incoherente_pie(h, y2, h_ref, y2_ref):
@@ -402,6 +407,55 @@ def _saltos_pie(B, pres, mask):
             B[ks[i], lado] = np.nan
         quitados += len(fuera)
     return quitados
+
+
+def descartes_por_rival(B, pres, mask):
+    """Devuelve una mascara (T, 2) sin modificar las cajas normalizadas ni su presencia.
+
+    En un salto unilateral, el tramo bueno puede ser el MAS CORTO. Exigimos que el rival sea
+    estable en la costura y que solo a un lado de ella se cumplan las puertas de pie y talla
+    de pareja_v2. Si ambos cambian de plano, falta el rival o discrepan los extremos, nos
+    abstenemos. Solo se descartan observaciones compartidas, nunca un hueco sin referencia.
+    """
+    fuera = np.zeros_like(pres, dtype=bool)
+    validas = pres & np.isfinite(B).all(axis=2) & (B[..., 3] > B[..., 1]) & (B[..., 2] > B[..., 0])
+    ks = np.flatnonzero(mask & validas.all(axis=1))
+    if len(ks) < RIVAL_MIN + 1:
+        return fuera
+
+    pie = B[ks, :, 3]
+    h = pie - B[ks, :, 1]
+    # Usar la talla menor da la misma decision al recorrer el clip al reves.
+    menor = np.minimum(h[:-1], h[1:])
+    delta = np.abs(np.diff(pie, axis=0)) / menor
+    salto = delta > SALTO_PIE_U
+    cortes_plano = np.cumsum(np.logical_not(mask))
+    mismo_plano = (np.diff(ks) <= SALTO_PIE_HUECO) & (np.diff(cortes_plano[ks]) == 0)
+    if not (mismo_plano & salto.any(axis=1)).any():
+        return fuera
+    estable = (delta <= SALTO_PIE_PIE) & (np.maximum(h[:-1], h[1:]) <= SALTO_PIE_ALTO * menor)
+    dpie = np.abs(pie[:, 0] - pie[:, 1])
+    compatible = ((dpie <= PAR.DPIE_ABS_MAX) & (dpie <= PAR.DPIE_REL_MAX * h.mean(axis=1))
+                  & (h.max(axis=1) <= PAR.RAZON_TALLA_MAX * h.min(axis=1)))
+    cortes = ~mismo_plano | salto.any(axis=1) | (compatible[:-1] != compatible[1:])
+    tramos = np.split(np.arange(len(ks)), np.flatnonzero(cortes) + 1)
+    for i, tramo in enumerate(tramos):
+        if compatible[tramo[0]]:
+            continue
+        sospechosos = []
+        for vecino, borde in ((i - 1, tramo[0] - 1), (i + 1, tramo[-1])):
+            if not 0 <= vecino < len(tramos) or not mismo_plano[borde]:
+                continue
+            otro = tramos[vecino]
+            if len(otro) < RIVAL_MIN or not compatible[otro[0]]:
+                continue
+            for lado in (0, 1):
+                if salto[borde, lado] and estable[borde, 1 - lado]:
+                    sospechosos.append(lado)
+        # Una o dos cajas sueltas requieren confirmacion por ambos extremos.
+        if len(set(sospechosos)) == 1 and (len(tramo) >= RIVAL_MIN or len(sospechosos) == 2):
+            fuera[ks[tramo], sospechosos[0]] = True
+    return fuera
 
 
 def _de_las_crudas(cajas, cuadros, k, est, W, H, prohibida=None):
@@ -546,6 +600,20 @@ def procesa(cajas, cuadros, W, H, T, yolo=None, frames=None, gris=None, cron=Non
     nsalto += _continuidad(B, pres, W, H, T)
     nsaltopie = _saltos_pie(B, pres, mask) if SALTO_PIE else 0
     ntiras = _quita_tiras(B, pres, W, H, T)
+    if SALTO_PIE_RIVAL:
+        fuera = descartes_por_rival(B, pres, mask)
+        nsaltopie = int(fuera.sum())
+        if nsaltopie:
+            pres[fuera] = False
+            B[fuera] = np.nan
+            # Be se calculo antes de la redeteccion. Reestimar solo los lados afectados,
+            # sin dejar el descarte como ancla ni perder el origen de las cajas conservadas.
+            lados = fuera.any(axis=0)
+            nuevas, origen = RD.estima_cajas(B, pres, T)
+            origen[pres & (tipo == 3)] = 3
+            Be[:, lados] = nuevas[:, lados]
+            tipo[:, lados] = origen[:, lados]
+        res["motivo"] += " | SALTO_PIE=rival: %d cajas descartadas" % nsaltopie
     mask, ini, recortados = _recorta(pres, mask)
     marca("limpieza", t)
     ambos = float((pres[mask].sum(axis=1) == 2).mean()) if mask.any() else float("nan")

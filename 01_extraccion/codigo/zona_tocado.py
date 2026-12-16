@@ -119,19 +119,21 @@ def a_halpe(KP, SC):
     return out
 
 
-def apoyo(k, caja, thr=0.3):
+def apoyo(k, caja=None, thr=0.3):
     """El punto de apoyo: media de talon y puntas de los dos pies; el tobillo si faltan; la base de
-    la caja si falta todo."""
+    la caja si se proporciona. Sin apoyo observado ni caja devuelve un hueco."""
     pts = []
     for lado in (0, 1):
         idx = _PIE[lado]
-        bien = k[idx, 2] > thr
+        bien = (k[idx, 2] > thr) & np.isfinite(k[idx, :2]).all(axis=1)
         if bien.sum() >= 2:
             pts.append(k[idx][bien, :2].mean(0))
-        elif k[_TOBILLO[lado], 2] > thr:
+        elif k[_TOBILLO[lado], 2] > thr and np.isfinite(k[_TOBILLO[lado], :2]).all():
             pts.append(k[_TOBILLO[lado], :2])
     if pts:
         return np.mean(pts, 0).astype(np.float32)
+    if caja is None:
+        return np.full(2, np.nan, np.float32)
     return np.array([(caja[0] + caja[2]) / 2, caja[3]], np.float32)
 
 
@@ -139,7 +141,10 @@ def largo_cuerpo(k, thr=0.3):
     """Tobillo-rodilla-cadera + cadera-hombro + hombro-nariz, en px (~0,93 x estatura)."""
     def seg(a, b):
         return np.linalg.norm(k[a, :2] - k[b, :2]) if k[a, 2] > thr and k[b, 2] > thr else np.nan
-    pierna = np.nanmean([seg(15, 13) + seg(13, 11), seg(16, 14) + seg(14, 12)])
+    piernas = np.array([seg(15, 13) + seg(13, 11), seg(16, 14) + seg(14, 12)])
+    if not np.isfinite(piernas).any():
+        return np.nan
+    pierna = np.nanmean(piernas)
     if min(k[[5, 6, 11, 12], 2]) <= thr or not np.isfinite(pierna):
         return np.nan
     cad, hom = (k[11, :2] + k[12, :2]) / 2, (k[5, :2] + k[6, :2]) / 2
@@ -171,58 +176,106 @@ def cuadro_tocado(clip, video, torneo):
     return int(min(g["cuadro_encendido"] for g in filas)), via
 
 
-def analiza(clip, video, torneo=None):
+def _ventana(cal, tf, fps):
+    if tf is None:
+        return []
+    inicio = max(0, tf - int(VENTANA_S * fps))
+    fin = min(len(cal["H"]), tf + 2)
+    return [t for t in range(inicio, fin)
+            if np.isfinite(cal["H"][t]).all() and cal["conf"][t] >= CFG_PISTA["min_conf"]]
+
+
+def analiza(clip, video, torneo=None, completa=False):
     t0 = time.perf_counter()
     r = {"clip": clip}
-    z = np.load(RU.TRABAJO / ("poses_%s.npz" % clip), allow_pickle=True)
-    if "KP" not in z.files:
-        r["motivo"] = "poses con otro esquema"
-        return r
-    KP, SC, B, origen = z["KP"], z["SC"], z["B"], z["origen"]
-    W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
-    fps = float(z["fps"]) if "fps" in z.files else 30.0
+    with np.load(RU.TRABAJO / ("poses_%s.npz" % clip), allow_pickle=False) as z:
+        if "KP" not in z.files:
+            r["motivo"] = "poses con otro esquema"
+            return r
+        KP, SC, B, origen = z["KP"], z["SC"], z["B"], z["origen"]
+        W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
+        fps = float(z["fps"]) if "fps" in z.files else 30.0
+        mask = z["mask"].astype(bool) if "mask" in z else np.ones(T, bool)
+        tipo = z["tipo"] if "tipo" in z else None
+        pres = z["pres"].astype(bool) if "pres" in z else np.isin(origen, (0, 3))
+    revision = RU.TRABAJO / f"revision_{clip}.npz"
+    if tipo is None and revision.is_file():
+        with np.load(revision, allow_pickle=False) as z:
+            tipo = z["tipo"] if "tipo" in z else None
     tf, via = cuadro_tocado(clip, video, torneo)
+    movimiento = RU.TRABAJO / f"movimiento_{clip}.npz"
+    if completa and movimiento.is_file():
+        # La campaña ya ha comprobado canales, discordancias y tiempos de encendido.
+        from evidencia_florete import cargar
+        tf = cargar(movimiento)["ancla"]
     r.update(cuadro_tocado=tf, via_luz=via)
-    if tf is None:
+    if tf is None and not completa:
         r["motivo"] = "sin luz"
         return r
-    if tf >= T:
+    if tf is not None and not 0 <= tf < T:
         r["motivo"] = "tocado fuera de las poses"
         return r
     k26 = a_halpe(KP, SC)
     Bpx = B * np.array([W, H, W, H])
-    pf = _rasgos(video, W, H, T, tf, Bpx, k26, BANDA_ROTULO)
+    # En la campaña, la lectura del aparato solo fija el instante de consulta.
+    # La pista se puede medir también antes, después y en clips sin luces.
+    hasta = T - 1 if completa else tf
+    pf = _rasgos(video, W, H, T, hasta, Bpx, k26, BANDA_ROTULO)
     Tn = len(pf.feats)
     pies = np.full((Tn, 2, 2), np.nan, np.float32)
+    # -1 ausente, 0 observado, 1 interpolado, 3 redetectado, 4 base de caja.
+    procedencia = np.full((Tn, 2), -1, dtype=np.int8)
     alt = np.full((Tn, 2), np.nan, np.float32)
     for t in range(Tn):
         for s in (0, 1):
-            if origen[t, s] in (0, 1) and np.isfinite(Bpx[t, s]).all():
-                pies[t, s] = apoyo(k26[t, s], Bpx[t, s])
+            if mask[t] and origen[t, s] in (0, 1, 3) and np.isfinite(Bpx[t, s]).all():
+                pie = apoyo(k26[t, s])
+                if not np.isfinite(pie).all():
+                    procedencia[t, s] = 4
+                    pie = apoyo(k26[t, s], Bpx[t, s])
+                elif origen[t, s] == 1:
+                    procedencia[t, s] = 1
+                elif pres[t, s]:
+                    redetectado = origen[t, s] == 3 or (tipo is not None and tipo[t, s] == 3)
+                    procedencia[t, s] = 3 if redetectado else 0
+                pies[t, s] = pie
                 alt[t, s] = largo_cuerpo(k26[t, s])
+    medido = np.isin(procedencia, (0, 3))
     cal = PL.calibrate(pf.feats, pies, alt, CFG_PISTA, (W, H))
+    tq = -1 if tf is None else min(tf, Tn - 1)
+    cand = _ventana(cal, tf, fps)
+    calibrada = (cal["conf"] >= CFG_PISTA["min_conf"]) & medido.all(1)
+    r["via_h"] = "estricta" if cand or calibrada.any() else None
+    if completa and not cand and (tf is not None or not calibrada.any()) and medido.all(1).any():
+        # Ampliar el campo solo con tres marcas coherentes y anclas repetidas.
+        # Ajustar con cuerpos observados, nunca sobre cajas ni poses rellenadas.
+        pf2 = _rasgos(video, W, H, T, hasta, Bpx, k26, 0.90, contraste_color=True)
+        cal2 = PL.calibrate(pf2.feats, np.where(medido[..., None], pies, np.nan),
+                            np.where(medido, alt, np.nan), {**CFG_PISTA, "marcas_centrales": True}, (W, H))
+        cand2 = _ventana(cal2, tf, fps)
+        recuperada = (cal2["conf"] >= CFG_PISTA["min_conf"]) & medido.all(1)
+        if cand2 or recuperada.sum() > calibrada.sum():
+            cal, cand, pf = cal2, cand2, pf2
+            r["via_h"] = "marcas_centrales"
+    elif not completa and tf is not None and not cand and RESPALDO:
+        pf2 = _rasgos(video, W, H, T, hasta, Bpx, k26, BANDA_RESPALDO)
+        cal2 = PL.calibrate(pf2.feats, pies, alt, CFG_PISTA, (W, H))
+        cand = _ventana(cal2, tf, fps)
+        if cand:
+            cal, pf = cal2, pf2
+            r["via_h"] = "rotulo_%.2f" % BANDA_RESPALDO
     Hs, conf = cal["H"], cal["conf"]
     r["frac_cuadros_con_h"] = round(float((conf >= CFG_PISTA["min_conf"]).mean()), 3) if Tn else 0.0
-    tq = min(tf, Tn - 1)
-    w = int(VENTANA_S * fps)
-    cand = [t for t in range(max(0, tq - w), min(Tn, tq + 2))
-            if np.isfinite(Hs[t]).all() and conf[t] >= CFG_PISTA["min_conf"]]
-    r["via_h"] = "estricta" if cand else None
-    if not cand and RESPALDO:
-        pf2 = _rasgos(video, W, H, T, tf, Bpx, k26, BANDA_RESPALDO)
-        if len(pf2.feats) == Tn:
-            cal2 = PL.calibrate(pf2.feats, pies, alt, CFG_PISTA, (W, H))
-            cand = [t for t in range(max(0, tq - w), min(Tn, tq + 2))
-                    if np.isfinite(cal2["H"][t]).all() and cal2["conf"][t] >= CFG_PISTA["min_conf"]]
-            if cand:
-                cal = cal2
-                Hs, conf = cal["H"], cal["conf"]
-                r["via_h"] = "rotulo_%.2f" % BANDA_RESPALDO
     r["_cal"] = {"H": np.asarray(Hs, np.float32), "conf": np.asarray(conf, np.float32),
                  "metodo": np.array([str(m) for m in cal["method"]]), "pies": pies, "alt": alt,
-                 "fps": fps, "W": W, "H_px": H, "cuadro_tocado": tf}
+                 "apoyo_origen": procedencia, "cortes": cal["cortes"],
+                 "estabilizacion": PL.estabilizacion(pf.feats, cal["cortes"]),
+                 "fps": fps, "W": W, "H_px": H, "cuadro_tocado": tq, "apoyo_medido": medido}
     """Para `GUARDA_H`; `escribe` solo saca las `COLUMNAS`, asi que esto no llega al CSV."""
-    if not cand and TRIPODE:
+    if tf is None:
+        r.update(motivo="sin luz", s=round(time.perf_counter() - t0, 1))
+        return r
+    if not completa and not cand and TRIPODE:
         rt = _tripode(pf, pies, alt, tq, fps, W, H)
         if rt is not None:
             xs = rt["xs"]
@@ -234,13 +287,19 @@ def analiza(clip, video, torneo=None):
         r["motivo"] = "sin homografia confiable en +-%.1f s del tocado" % VENTANA_S
         r["s"] = round(time.perf_counter() - t0, 1)
         return r
-    tt = min(cand, key=lambda t: abs(t - tq))
-    xs = [float(PL.to_m(Hs[tt], pies[tt, s][None])[0, 0]) if np.isfinite(pies[tt, s]).all()
-          else None for s in (0, 1)]
-    vx = [x for x in xs if x is not None]
-    if not vx:
-        r["motivo"] = "sin pies en el cuadro usado"
+    import scouting_v2
+    proyecciones, _ = scouting_v2._proyecta(Hs[cand], conf[cand], pies[cand], CFG_PISTA["min_conf"])
+    if completa:
+        proyecciones[~medido[cand]] = np.nan
+    validos = np.isfinite(proyecciones[..., 0])
+    disponibles = validos.all(axis=1) if completa else validos.any(axis=1)
+    if not disponibles.any():
+        r["motivo"] = "sin apoyos proyectables en la ventana"
         return r
+    indice = min(np.flatnonzero(disponibles), key=lambda i: abs(cand[i] - tq))
+    tt = cand[indice]
+    xs = [float(x) if np.isfinite(x) else None for x in proyecciones[indice, :, 0]]
+    vx = [x for x in xs if x is not None]
     x = float(np.mean(vx))
     r.update(motivo="ok", cuadro_usado=tt, x_izq_m=xs[0], x_der_m=xs[1], x_tocado_m=round(x, 3),
              zona=ZONAS[zona(x)], conf_h=round(float(conf[tt]), 3), metodo_h=str(cal["method"][tt]),
@@ -267,19 +326,21 @@ def _tripode(pf, pies, alt, tq, fps, W, H):
     return res if PT.acepta(res, *TRIPODE_REGLA) else None
 
 
-def _rasgos(video, W, H, T, tf, Bpx, k26, banda):
+def _rasgos(video, W, H, T, tf, Bpx, k26, banda, contraste_color=False):
     """Los rasgos de `pista_lineas` hasta el tocado + 3, con la franja del rotulo en `banda`."""
     cap = cv2.VideoCapture(video)
-    pf = PL.PisteFeatures(CFG_VIDEO, (W, H))
-    for t in range(min(T, tf + 3)):
-        ok, img = cap.read()
-        if not ok:
-            break
-        if img.shape[1] != W or img.shape[0] != H:
-            img = cv2.resize(img, (W, H))
-        okb = np.isfinite(Bpx[t]).all(1)
-        pf.process(img, Bpx[t][okb].astype(np.float32), banda * H, k26[t][okb])
-    cap.release()
+    pf = PL.PisteFeatures({**CFG_VIDEO, "contraste_color": contraste_color}, (W, H))
+    try:
+        for t in range(min(T, tf + 3)):
+            ok, img = cap.read()
+            if not ok:
+                raise OSError(f"Vídeo incompleto al calibrar la pista en el cuadro {t}")
+            if img.shape[1] != W or img.shape[0] != H:
+                img = cv2.resize(img, (W, H))
+            okb = np.isfinite(Bpx[t]).all(1)
+            pf.process(img, Bpx[t][okb].astype(np.float32), banda * H, k26[t][okb])
+    finally:
+        cap.release()
     return pf
 
 
@@ -303,6 +364,9 @@ def guarda_h(r):
     tmp = p.with_name(p.name + ".part")
     with open(tmp, "wb") as fh:
         np.savez_compressed(fh, H=c["H"], conf=c["conf"], metodo=c["metodo"],
+                            apoyo_medido=c["apoyo_medido"], apoyo_origen=c["apoyo_origen"],
+                            cortes=c["cortes"], via_h=r.get("via_h") or "",
+                            estabilizacion=c["estabilizacion"],
                             pies=np.asarray(c["pies"], np.float32), alt=np.asarray(c["alt"], np.float32),
                             fps=np.float64(c["fps"]), W=np.int32(c["W"]), H_px=np.int32(c["H_px"]),
                             cuadro_tocado=np.int32(c["cuadro_tocado"]), cuadro_usado=np.int32(
@@ -315,8 +379,8 @@ def guarda_h(r):
 def corre(clip, ctx):
     """Para `pipeline.py`. Escribe SIEMPRE el CSV, tambien cuando no hay respuesta: un clip sin luz
     es un clip hecho cuya respuesta es `sin luz`, y si no se escribiera se reintentaria sin fin."""
-    r = analiza(clip, ctx["video"], ctx.get("torneo"))
-    if FUSION:
+    r = analiza(clip, ctx["video"], ctx.get("torneo"), completa=ctx.get("pista_completa", False))
+    if FUSION and r.get("cuadro_tocado") is not None:
         try:
             import angulo_lejano as AL
             ra = AL.rasgos(clip, r, ctx["video"])

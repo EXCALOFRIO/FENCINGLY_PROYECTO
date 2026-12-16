@@ -348,7 +348,7 @@ def carga_poses(clip: str):
     p = RU.TRABAJO / ("poses_%s.npz" % clip)
     if not p.exists():
         return None
-    with np.load(p, allow_pickle=True) as z:
+    with np.load(p, allow_pickle=False) as z:
         out = {"KP": z["KP"], "SC": z["SC"], "T": int(z["T"]), "origen": z["origen"]}
         """`hueco` ES EL LARGO DEL HUECO DEL QUE SALE CADA POSE INVENTADA, y se carga porque sin el no
         se puede decir lo mas importante de un evento: si esta detectado sobre una pose MEDIDA o
@@ -450,6 +450,11 @@ def apoyos(res, poses=None) -> dict:
     x1 = np.nanmedian(C[:, 1, 0])
     if np.isfinite(x0) and np.isfinite(x1):
         assert x0 <= x1, ("el convenio del eje no se cumple: lado0 %.2f > lado1 %.2f" % (x0, x1))
+    return resumen_apoyos(C, P1, P2, org, mask)
+
+
+def resumen_apoyos(C, P1, P2, org, mask):
+    """Mismas distancias y controles para la placa clásica y la calibración por cuadro."""
     dpies = np.abs(P1[:, :, 0] - P2[:, :, 0])
     """LA SEPARACION DE PIES SE MIDE SOLO A LO LARGO DE LA PISTA, y hay dos razones, una de esgrima y
     una de medida.
@@ -484,7 +489,7 @@ def _lleva(M, p):
     return v[:2] / v[2]
 
 
-def controles_fisicos(ap, mask, ancho_m) -> dict:
+def controles_fisicos(ap, mask, ancho_m, centrada=False) -> dict:
     """QUE HACE: los CONTROLES FISICOS de la posicion, que son los que dicen si la trayectoria es
     creible sin necesitar ninguna verdad-terreno.
 
@@ -523,6 +528,8 @@ def controles_fisicos(ap, mask, ancho_m) -> dict:
             sep.append(v)
     y = C[ks][:, :, 1]
     y = y[np.isfinite(y)]
+    if centrada:
+        y = y + ancho_m / 2
     if y.size:
         out["frac_fuera_pista"] = float(((y < -0.15) | (y > ancho_m + 0.15)).mean())
     if rec:
@@ -598,8 +605,8 @@ def ruido(C, mask, fps) -> dict:
             d = np.abs(x - xs)
             d = d[np.isfinite(d) & mask]
             tem[lado].append(d)
-    tx = np.concatenate([tem[l][0] for l in (0, 1) if len(tem[l][0])]) if True else np.array([])
-    ty = np.concatenate([tem[l][1] for l in (0, 1) if len(tem[l][1])])
+    tx = np.concatenate([tem[l][0] for l in (0, 1)])
+    ty = np.concatenate([tem[l][1] for l in (0, 1)])
     if tx.size:
         out["temblor_largo_p50_m"] = float(np.median(tx))
         out["temblor_largo_p95_m"] = float(np.percentile(tx, 95))
@@ -669,8 +676,8 @@ def eventos(ap, r, fps, poses=None, paso=4, eje_brazo="hombro", res=None) -> lis
         el fondo completo del cuadro 239 de `GentleQuerulousElephantseal`, con los pies a 1,48 m y
         verificado a ojo en la imagen, no se detectaba. El criterio no estaba mal: estaba mal
         implementado, y solo se vio sacando el recorte del falso negativo."""
-        pd = np.nanmax(np.stack([_suave(P1[:, lado, 0]) * haciarival,
-                                 _suave(P2[:, lado, 0]) * haciarival]), axis=0) * haciarival
+        pd = np.fmax(_suave(P1[:, lado, 0]) * haciarival,
+                     _suave(P2[:, lado, 0]) * haciarival) * haciarival
         ev += _fondos(sx, dp, pd, P1, P2, lado, haciarival, ks, C, fps,
                       guardia=guardia[lado])
         ev += _pasos(P1, P2, C, lado, haciarival, ks, fps, version=paso)
@@ -908,8 +915,9 @@ def eventos_sin_homografia(res, fps, poses=None) -> list:
                 continue
             p = Mk[k] @ np.array([0.5 * (B[k, lado, 0] + B[k, lado, 2]) * W,
                                   B[k, lado, 3] * H, 1.0])
-            X[k, lado] = (p[0] / p[2]) / alto
-    v = np.nanmax(np.stack([_vel1(X[:, 0], fps), _vel1(X[:, 1], fps)]), axis=0)
+            if np.isfinite(p).all() and abs(p[2]) > 1e-8:
+                X[k, lado] = (p[0] / p[2]) / alto
+    v = np.fmax(_vel1(X[:, 0], fps), _vel1(X[:, 1], fps))
     v = _suave(v, 3)
     out = []
     i = ks[0]
@@ -1536,7 +1544,7 @@ def _acciones(C, ks, fps):
     """CRITERIO DE INICIO Y FIN DE ACCION, declarado: empieza cuando alguno de los dos pasa de
     `ACCION_V_MS` y acaba cuando los dos llevan `ACCION_QUIETO` cuadros por debajo.
     """
-    v = np.nanmax(np.stack([_vel(C[:, 0], fps), _vel(C[:, 1], fps)]), axis=0)
+    v = np.fmax(_vel(C[:, 0], fps), _vel(C[:, 1], fps))
     v = _suave(v, 3)
     out = []
     i = ks[0]
@@ -1665,16 +1673,18 @@ def _brazos(poses, r, C, ks, eje="hombro", acciones=None):
             kp = KP[k, lado]
             if min(sc[i0], sc[M["root"]]) < CONF_MIN:
                 continue
-            th = [i for i in HOMBROS + CADERAS if sc[i] >= CONF_MIN]
-            if len(th) < 2:
+            hombros = [kp[i] for i in HOMBROS if sc[i] >= CONF_MIN and np.isfinite(kp[i]).all()]
+            caderas = [kp[i] for i in CADERAS if sc[i] >= CONF_MIN and np.isfinite(kp[i]).all()]
+            if not hombros or not caderas:
                 continue
-            hom = np.nanmean([kp[i] for i in HOMBROS if sc[i] >= CONF_MIN] or [np.nan], axis=0)
-            cad = np.nanmean([kp[i] for i in CADERAS if sc[i] >= CONF_MIN] or [np.nan], axis=0)
+            hom, cad = np.mean(hombros, axis=0), np.mean(caderas, axis=0)
             torso = float(np.linalg.norm(hom - cad)) if np.isfinite(hom).all() and \
                 np.isfinite(cad).all() else np.nan
             if not np.isfinite(torso) or torso < 5.0:
                 continue
             L[k] = float(np.linalg.norm(kp[M["root"]] - kp[i0])) / torso
+        if not np.isfinite(L).any():
+            continue
         base = np.nanmedian(L)
         if not np.isfinite(base) or base <= 0:
             continue
@@ -2039,7 +2049,7 @@ def serie(ev, ap, clip, fps, poses=None, extra=None) -> list:
             o = org[k0:k1 + 1, lado]
             h = hue[k0:k1 + 1, lado] if hue is not None and k1 < len(hue) else None
             f["origen_max"] = int(o.max()) if o.size else None
-            f["pose_fiable"] = bool(o.size and o.max() == 0)
+            f["pose_fiable"] = bool(o.size and np.isin(o, (0, 3)).all())
             f["hueco_max"] = int(h.max()) if h is not None and h.size else None
             f["hueco_sin_medir"] = bool(f["hueco_max"] is not None
                                         and f["hueco_max"] > HUECO_SIN_MEDIR)

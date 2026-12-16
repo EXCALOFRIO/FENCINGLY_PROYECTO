@@ -81,6 +81,15 @@ class Recuperacion(unittest.TestCase):
         self.assertEqual(self.corre(), "pausados")
         self.assertEqual(C.completas(self.d, C.leer(self.d)), 1)
 
+    def test_nueva_calibracion_reutiliza_hasta_luces(self):
+        with patch.object(C, "ejecutar", side_effect=self.simula) as etapas:
+            self.corre()
+            with patch.dict(C.REVISION, pista=C.REVISION["pista"] + 1):
+                self.assertTrue(C.necesita_actualizar(C.leer(self.d), 3))
+                self.assertEqual(self.corre(), "procesados")
+                self.assertEqual([c.args[0] for c in etapas.call_args_list[5:]], ["pista", "eventos"])
+                self.assertEqual(self.corre(), "omitidos")
+
     def test_solo_identificadores_simples(self):
         for clip in ("../video", "a\\b", "", ".."):
             with self.assertRaises(ValueError):
@@ -88,6 +97,18 @@ class Recuperacion(unittest.TestCase):
 
 
 class Evidencia(unittest.TestCase):
+    def test_mano_oculta_conserva_tronco_y_pies(self):
+        kp = np.ones((50, 2, 63, 2), np.float32)
+        kp[:, :, E.TOBILLOS[0], 0] += 50
+        sc = np.ones(kp.shape[:-1])
+        sc[:, 0, E.MANOS_RAIZ[1]] = 0.1
+        x = E.secuencia(kp, sc, np.zeros((50, 2)), np.ones(50, bool), np.full((50, 2), 100), 25, 50)
+        np.testing.assert_array_equal(x[:, :, -1], 1)
+        np.testing.assert_array_equal(x[0, :, -2], 0)
+        np.testing.assert_array_equal(x[1, :, -2], 1)
+        np.testing.assert_array_equal(x[0, :, 2:4], 0)
+        np.testing.assert_allclose(x[0, :, 5], 0.5)
+
     def test_luces_inconsistentes_no_deciden(self):
         izq = dict(canal="roja", lado="L", cuadro_encendido=45, discordante=False)
         der = dict(canal="verde", lado="R", cuadro_encendido=48, discordante=False)

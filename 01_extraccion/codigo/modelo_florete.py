@@ -52,6 +52,9 @@ def historico(man, excluidos):
     df = pd.read_csv(RU.MUESTRAS / "luces/una_luz_y_contraataque.csv")
     if df["clip"].duplicated().any():
         raise ValueError("Clips duplicados en F15")
+    for columna in ("roja", "verde", "blanca", "label_ok"):
+        if not pd.api.types.is_bool_dtype(df[columna]):
+            raise ValueError(f"Indicadores no booleanos en F15: {columna}")
     for r in df.itertuples(index=False):
         if not (r.n_color == 2 and r.roja and r.verde and not r.blanca and r.label_ok):
             excluidos["sin_dos_luces_validas"] += 1
@@ -61,9 +64,10 @@ def historico(man, excluidos):
             continue
         m = man.loc[r.clip]
         v = np.array([r.v_acerca_izq, r.v_acerca_der])
+        primero = "same_frame" if r.dt_ms == 0 else "left" if r.dt_ms > 0 else "right"
         if (m.torneo != r.sede or m.touch not in LADOS or m.touch != r.touch
-                or not np.isfinite(v).all() or not r.cobertura >= 0.8
-                or not abs(r.dt_ms) <= 1000 * EV.MAX_DESFASE_S):
+                or not np.isfinite(v).all() or not 0.8 <= r.cobertura <= 1
+                or r.first_light != primero or not abs(r.dt_ms) <= 1000 * EV.MAX_DESFASE_S):
             excluidos["inconsistente_o_incompleto"] += 1
             continue
         yield Ejemplo(r.clip, m.torneo, EV.ventana(v, r.dt_ms / 1000), LADOS.index(m.touch),
@@ -76,7 +80,7 @@ def secuencias(raiz, man, excluidos):
         if datos.get("fuente") != "catalogo" or d.name not in man.index:
             excluidos["sin_catalogo"] += 1
             continue
-        if not campana.integro(d, "luces", datos["etapas"].get("luces")):
+        if campana.completas(d, datos) <= campana.ETAPAS.index("luces"):
             excluidos["sin_movimiento"] += 1
             continue
         e = EV.cargar(campana.archivo(d, "movimiento"))
@@ -176,6 +180,8 @@ def paso(modelo, x, y, inicio, indices, optimizador, epoca):
             perdidas.append(F.cross_entropy(logits, y[j]))
         if aux is not None and (inicio[j] >= 0).any():
             perdidas.append(0.4 * F.cross_entropy(aux, inicio[j]))
+        if not perdidas:
+            continue
         sum(perdidas).backward()
         torch.nn.utils.clip_grad_norm_(modelo.parameters(), 1.0)
         optimizador.step()
@@ -199,9 +205,11 @@ def metricas(prob, y):
     matriz = torch.bincount(2 * y + p, minlength=4).reshape(2, 2)
     f1 = 2 * matriz.diag() / (matriz.sum(0) + matriz.sum(1)).clamp_min(1)
     return {
-        "n": len(y), "acierto": acierto(p, y), "macro_f1": float(f1.mean()),
+        "n": len(y), "aciertos": int((p == y).sum()),
+        "acierto": acierto(p, y), "macro_f1": float(f1.mean()),
         "matriz": matriz.tolist(), "brier": float(((prob[:, 1] - y) ** 2).mean()),
         "aceptados": int(acepta.sum()), "cobertura": float(acepta.double().mean()),
+        "aciertos_aceptados": int(((p == y) & acepta).sum()),
         "acierto_aceptados": acierto(p[acepta], y[acepta]),
     }
 
@@ -217,16 +225,30 @@ def habilitado(validacion):
     return inferior > 0.5
 
 
+def salidas(modelo, x, indices, cabeza=0, espejo=False):
+    """Mantiene acotada la memoria también al evaluar decenas de miles de secuencias."""
+    lotes = []
+    for i in range(0, len(indices), 256):
+        lote = x[indices[i:i + 256]]
+        lotes.append(modelo(lote.flip(1) if espejo else lote)[cabeza])
+    return torch.cat(lotes)
+
+
 @torch.no_grad()
-def evaluar(modelo, x, y, inicio, indices):
+def evaluar(modelo, x, y, inicio, indices, filas):
     modelo.eval()
-    val = [i for i in indices["validacion"] if y[i] >= 0]
-    test = [i for i in indices["prueba"] if y[i] >= 0]
-    logval = modelo(x[val])[0]
+    val = [i for i in indices["validacion"] if filas[i].punto >= 0]
+    test = [i for i in indices["prueba"] if filas[i].punto >= 0]
+    logval = salidas(modelo, x, val)
     temperatura = calibrar(logval, y[val])
     validacion = metricas((logval / temperatura).softmax(-1), y[val])
-    prueba = (modelo(x[test])[0] / temperatura).softmax(-1)
+    prueba = (salidas(modelo, x, test) / temperatura).softmax(-1)
     m = metricas(prueba, y[test])
+    por_torneo = {}
+    for pos, i in enumerate(test):
+        por_torneo.setdefault(filas[i].torneo, []).append(pos)
+    etiquetas = y[test]
+    m["por_torneo"] = {t: metricas(prueba[pos], etiquetas[pos]) for t, pos in por_torneo.items()}
     train = y[indices["entrenamiento"]]
     mayoritaria = train[train >= 0].bincount(minlength=2).argmax()
     m["base_mayoritaria"] = acierto(mayoritaria, y[test])
@@ -235,11 +257,11 @@ def evaluar(modelo, x, y, inicio, indices):
         "n": int(an.sum()), "gana_quien_inicia": acierto(inicio[test][an], y[test][an]),
         "modelo_mismos_clips": acierto(prueba.argmax(1)[an], y[test][an]),
     }
-    ini_test = [i for i in indices["prueba"] if inicio[i] >= 0]
-    if modelo.tipo == "serie" and ini_test:
-        ini_pred = modelo(x[ini_test])[1].argmax(1)
+    ini_test = [i for i in indices["prueba"] if filas[i].inicio >= 0]
+    if modelo.tipo == "serie" and ini_test and any(filas[i].inicio >= 0 for i in indices["entrenamiento"]):
+        ini_pred = salidas(modelo, x, ini_test, cabeza=1).argmax(1)
         m["prediccion_inicio"] = {"n": len(ini_test), "acierto": acierto(ini_pred, inicio[ini_test])}
-    espejo = (modelo(x[test].flip(1))[0] / temperatura).softmax(-1).flip(1)
+    espejo = (salidas(modelo, x, test, espejo=True) / temperatura).softmax(-1).flip(1)
     return {"temperatura": temperatura, "umbral": UMBRAL, "validacion": validacion, "prueba": m,
             "habilitado": habilitado(validacion),
             "error_espejo_max": float((espejo - prueba).abs().max())}
@@ -251,7 +273,7 @@ def guardar(destino, contenido):
     tmp.replace(destino)
 
 
-def ajustar(filas, tipo, destino, epocas, excluidos):
+def ajustar(filas, tipo, destino, epocas, excluidos, pausa=None):
     indices = grupos(filas)
     resumen = reparto(filas, indices)
     print(json.dumps(resumen, ensure_ascii=False))
@@ -281,10 +303,13 @@ def ajustar(filas, tipo, destino, epocas, excluidos):
     inicio = torch.tensor([f.inicio for f in filas], device=dispositivo)
     val = [i for i in indices["validacion"] if filas[i].punto >= 0]
     for epoca in range(arranque + 1, epocas + 1):
+        if pausa is not None and pausa.exists():
+            print(f"Pausa solicitada antes de la época {epoca}. Quita PARAR para continuar.")
+            return None
         paso(modelo, x, y, inicio, indices["entrenamiento"], optimizador, epoca)
         modelo.eval()
         with torch.no_grad():
-            perdida = float(F.cross_entropy(modelo(x[val])[0], y[val]))
+            perdida = float(F.cross_entropy(salidas(modelo, x, val), y[val]))
         if not math.isfinite(perdida):
             raise ValueError("Pérdida de validación no finita")
         if perdida < mejor:
@@ -297,7 +322,8 @@ def ajustar(filas, tipo, destino, epocas, excluidos):
     modelo.load_state_dict(pesos)
     informe = {"version": VERSION, "tipo": tipo, "huella": firma, "semilla": SEMILLA,
                "epocas": max(arranque, epocas), "epoca_elegida": elegida,
-               "reparto": resumen, "excluidos": excluidos, **evaluar(modelo, x, y, inicio, indices)}
+               "reparto": resumen, "excluidos": excluidos,
+               **evaluar(modelo, x, y, inicio, indices, filas)}
     guardar(destino / "modelo.pt", {"pesos": pesos, "informe": informe})
     campana.escribe_json(destino / "informe.json", informe)
     print(json.dumps(informe, ensure_ascii=False, indent=2))
@@ -311,6 +337,50 @@ def entrenar(args):
     with FileLock(str(destino / "sesion.lock"), timeout=0):
         filas, excluidos = ejemplos(args.trabajo, args.tipo)
         try:
-            ajustar(filas, args.tipo, destino, args.epocas, excluidos)
+            ajustar(filas, args.tipo, destino, args.epocas, excluidos, args.trabajo / "PARAR")
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
+
+
+def cargar(raiz, nombre):
+    """Carga el artefacto publicado, nunca los pesos a medio entrenar del checkpoint."""
+    ruta = raiz / "modelos" / nombre / "modelo.pt"
+    if not ruta.is_file():
+        raise SystemExit(f"No existe el modelo {nombre}. Ejecuta entrenar primero.")
+    paquete = torch.load(ruta, map_location="cpu", weights_only=True)
+    inf = paquete["informe"]
+    if (inf.get("version") != VERSION or inf.get("tipo") not in ("ventana", "serie")
+            or inf.get("umbral") != UMBRAL or not 0 < inf["temperatura"] < math.inf
+            or inf["habilitado"] != habilitado(inf["validacion"])):
+        raise ValueError("Versión o calibración incompatible. Vuelve a entrenar el modelo.")
+    modelo = Modelo(inf["tipo"])
+    modelo.load_state_dict(paquete["pesos"])
+    modelo.eval()
+    return modelo, inf
+
+
+@torch.inference_mode()
+def estimar(evidencia, predictor=None):
+    """Una sola luz se describe como señal, sin asignar un lado por orden o velocidad."""
+    lectura = evidencia["lectura"]
+    salida = {"lado": None, "confianza": None}
+    if lectura != "dos":
+        motivo = "una_luz" if lectura in LADOS else lectura
+        return {**salida, "motivo": motivo}
+    if predictor is None:
+        return {**salida, "motivo": "sin_modelo"}
+    modelo, informe = predictor
+    if not informe["habilitado"]:
+        return {**salida, "motivo": "validacion_insuficiente"}
+    if not evidencia["apta_" + modelo.tipo]:
+        return {**salida, "motivo": "movimiento_insuficiente"}
+    x = torch.as_tensor(evidencia[modelo.tipo], dtype=torch.float32).unsqueeze(0)
+    logits, _ = modelo(x)
+    prob = (logits / informe["temperatura"]).softmax(-1)[0]
+    if not torch.isfinite(prob).all():
+        return {**salida, "motivo": "movimiento_insuficiente"}
+    confianza, lado = prob.max(dim=0)
+    salida["confianza"] = round(float(confianza), 6)
+    if confianza < informe["umbral"]:
+        return {**salida, "motivo": "baja_confianza"}
+    return {**salida, "lado": LADOS[int(lado)], "motivo": "estimacion"}

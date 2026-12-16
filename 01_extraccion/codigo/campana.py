@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
 import random
@@ -29,6 +30,9 @@ SALIDAS = {
     "eventos": ("posicion_clip", "serie_eventos", "eventos"),
 }
 ETAPAS = tuple(SALIDAS)
+# La versión del estado describe su estructura. Cada etapa tiene además su
+# propia revisión de cálculo, para conservar las detecciones y las poses caras.
+REVISION = {"luces": 2, "pista": 3, "eventos": 2}
 NPZ = {"revision", "detx", "poses", "pista_h", "scout", "movimiento"}
 
 
@@ -38,6 +42,19 @@ def sha256(p):
         for bloque in iter(lambda: f.read(1024 * 1024), b""):
             h.update(bloque)
     return h.hexdigest()
+
+
+@lru_cache(maxsize=1)
+def entorno():
+    """Registra las versiones reales. Un clip puede terminarse en varias sesiones."""
+    versiones = {"python": sys.version.split()[0]}
+    for paquete in ("torch", "torchvision", "transformers", "ultralytics", "numpy",
+                    "opencv-python", "opencv-python-headless", "scipy", "pandas"):
+        try:
+            versiones[paquete] = importlib.metadata.version(paquete)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return versiones
 
 
 def escribe_json(p, datos):
@@ -80,12 +97,18 @@ def leer(d):
 def integro(d, etapa, info, verificar=True):
     if not isinstance(info, dict) or not isinstance(info.get("archivos"), dict):
         return False
+    if info.get("revision", 1) != REVISION.get(etapa, 1):
+        return False
     salidas = info["archivos"]
     esperadas = set(SALIDAS[etapa])
     if etapa == "eventos" and info.get("resultado") == "sin_eventos":
         return not salidas
     if etapa == "pista" and info.get("resultado") == "sin_calibracion":
         esperadas = {"zona"}
+    elif etapa == "pista" and info.get("resultado") == "sin_metros":
+        esperadas = set(SALIDAS["pista"])
+    elif info.get("resultado") != "ok":
+        return False
     if set(salidas) != esperadas:
         return False
     for clave, huella in salidas.items():
@@ -109,10 +132,16 @@ def directorios(raiz):
 
 def estado(raiz, verificar=False):
     cuenta = Counter()
+    pistas = Counter()
     for d in directorios(raiz):
         datos = leer(d)
         n = completas(d, datos, verificar)
-        if not datos or n < len(datos["etapas"]):
+        if n > ETAPAS.index("pista"):
+            pistas[datos["etapas"]["pista"]["resultado"]] += 1
+        if necesita_actualizar(datos, n):
+            cuenta["por_actualizar"] += 1
+            print(d.name, "nueva revisión desde", ETAPAS[n])
+        elif not datos or n < len(datos["etapas"]):
             cuenta["dañados"] += 1
             print(d.name, "requiere repetir desde", ETAPAS[n] if n < len(ETAPAS) else "inicio")
         elif datos.get("error"):
@@ -123,7 +152,17 @@ def estado(raiz, verificar=False):
         else:
             cuenta["pendientes"] += 1
     print("Clips:", sum(cuenta.values()), dict(cuenta))
+    if pistas:
+        print("Pista:", dict(pistas))
     return int(cuenta["errores"] + cuenta["dañados"] > 0)
+
+
+def necesita_actualizar(datos, n):
+    if n == len(ETAPAS):
+        return False
+    etapa = ETAPAS[n]
+    info = datos.get("etapas", {}).get(etapa)
+    return isinstance(info, dict) and info.get("revision", 1) != REVISION.get(etapa, 1)
 
 
 def seleccion(args):
@@ -146,7 +185,12 @@ def seleccion(args):
     else:
         if args.conjunto == "anotados":
             df = df.loc[df.initiated != ""]
-        ids = sorted(df.index)
+        if args.conjunto == "dos-luces":
+            # Prioriza las candidatas ya conocidas. La campaña vuelve a comprobar cada luz.
+            from modelo_florete import historico
+            ids = sorted(f.clip for f in historico(df, Counter()))
+        else:
+            ids = sorted(df.index)
         random.Random(20260922).shuffle(ids)
     for clip in ids:
         yield clip, df.at[clip, "torneo"], None
@@ -213,13 +257,17 @@ def ejecutar(etapa, clip, ctx):
     elif etapa == "pista":
         import zona_tocado
         import scouting_v2
-        zona_tocado.corre(clip, ctx)
+        zona_tocado.corre(clip, {**ctx, "pista_completa": True})
         if not local(clip, "pista_h").is_file():
             return "sin_calibracion", ("zona",)
-        scouting_v2.corre(clip)
+        resumen = scouting_v2.corre(clip)
+        if resumen["motivo"] != "ok":
+            raise RuntimeError(resumen["motivo"])
+        if not resumen["n_ambos_medidos"]:
+            return "sin_metros", SALIDAS[etapa]
     elif etapa == "eventos":
-        import grafica_pista
-        if grafica_pista.procesa(clip, con_figura=False) is None:
+        import eventos_campana
+        if eventos_campana.procesa(clip) is None:
             return "sin_eventos", ()
     return "ok", SALIDAS[etapa]
 
@@ -252,16 +300,15 @@ def limpiar_temporal(clip):
 def procesar(d, torneo, propio, args):
     clip = d.name
     datos = leer(d)
-    inicio = completas(d, datos)
     fin = ETAPAS.index(args.hasta) + 1
-    original = propio or RU.video(clip)
-    if original and datos.get("sha256_video") != sha256(Path(original)):
-        inicio = 0
-    if inicio >= fin:
-        return "omitidos"
-
     etapa = "video"
     try:
+        inicio = completas(d, datos)
+        original = propio or RU.video(clip)
+        if original and datos.get("sha256_video") != sha256(Path(original)):
+            inicio = 0
+        if inicio >= fin:
+            return "omitidos"
         video = preparar_video(clip, torneo, propio, args.descargar)
         huella = sha256(video)
         if datos.get("sha256_video") != huella:
@@ -274,6 +321,7 @@ def procesar(d, torneo, propio, args):
             for clave in info["archivos"]:
                 shutil.copyfile(archivo(d, clave), local(clip, clave))
         ctx = {"video": str(video), "torneo": torneo}
+        dispositivo = RU.dispositivo()
         for etapa in ETAPAS[inicio:fin]:
             if (args.trabajo / "PARAR").exists():
                 return "pausados"
@@ -282,7 +330,9 @@ def procesar(d, torneo, propio, args):
             resultado, claves = ejecutar(etapa, clip, ctx)
             datos["etapas"][etapa] = {
                 "archivos": publicar(d, claves), "resultado": resultado,
-                "segundos": round(time.monotonic() - t, 2), "device": RU.dispositivo(),
+                "revision": REVISION.get(etapa, 1),
+                "segundos": round(time.monotonic() - t, 2), "device": dispositivo,
+                "versiones": entorno(),
             }
             escribe_json(d / "estado.json", datos)
         return "procesados"
@@ -297,21 +347,48 @@ def procesar(d, torneo, propio, args):
         limpiar_temporal(clip)
 
 
-def extraer(args):
-    RU.PISTA.mkdir(exist_ok=True, parents=True)
-    cuenta = Counter()
-    for clip, torneo, propio in seleccion(args):
+def pendientes(args):
+    # Con un cupo pequeño un MP4 roto al principio del catálogo no debe monopolizar
+    # cada sesión. Intenta primero los demás y vuelve a los fallidos al final.
+    fallidos = []
+    for item in seleccion(args):
         if (args.trabajo / "PARAR").exists():
             print("Pausa solicitada. Quita PARAR para continuar.")
-            break
-        if args.max_nuevos and cuenta["procesados"] + cuenta["errores"] >= args.max_nuevos:
+            return
+        if args.max_nuevos and leer(carpeta(args.trabajo, item[0])).get("error"):
+            fallidos.append(item)
+        else:
+            yield item
+    yield from fallidos
+
+
+def extraer(args):
+    RU.dispositivo()  # falla una vez al arrancar si se pidió CUDA en una CPU
+    predictor = None
+    if args.modelo:
+        if ETAPAS.index(args.hasta) < ETAPAS.index("luces"):
+            raise SystemExit("--modelo requiere completar al menos la etapa luces")
+        import evidencia_florete
+        import modelo_florete
+        predictor = modelo_florete.cargar(args.trabajo, args.modelo)
+    RU.PISTA.mkdir(exist_ok=True, parents=True)
+    cuenta = Counter()
+    for clip, torneo, propio in pendientes(args):
+        if (args.trabajo / "PARAR").exists():
+            print("Pausa solicitada. Quita PARAR para continuar.")
             break
         d = carpeta(args.trabajo, clip)
         d.mkdir(parents=True, exist_ok=True)
         try:
             with FileLock(str(d / "sesion.lock"), timeout=0):
-                cuenta[procesar(d, torneo, propio, args)] += 1
+                estado_clip = procesar(d, torneo, propio, args)
+                cuenta[estado_clip] += 1
+                if predictor and estado_clip in ("procesados", "omitidos"):
+                    e = evidencia_florete.cargar(archivo(d, "movimiento"))
+                    print(clip, e["lectura"], modelo_florete.estimar(e, predictor), flush=True)
         except Timeout:
             cuenta["en_otro_proceso"] += 1
+        if args.max_nuevos and cuenta["procesados"] + cuenta["errores"] >= args.max_nuevos:
+            break
     print("Clips:", dict(cuenta), flush=True)
     return int(cuenta["errores"] > 0)

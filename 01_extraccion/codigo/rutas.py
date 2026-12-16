@@ -331,6 +331,11 @@ def hf_modelo(nombre):
     d = HF / "hub" / ("models--facebook--%s" % nombre) / "snapshots"
     if d.is_dir():
         snaps = sorted(p for p in d.iterdir() if p.is_dir())
+        if nombre == "sapiens2-pose-0.4b":
+            # Un corte de red puede dejar la carpeta creada antes de terminar los pesos.
+            archivos = ("config.json", "model.safetensors", "preprocessor_config.json")
+            snaps = [p for p in snaps if all((p / f).is_file() and (p / f).stat().st_size
+                                             for f in archivos)]
         if snaps:
             _una_vez("hf_" + nombre, "hf: %s -> %s%s"
                      % (nombre, snaps[-1].name,

@@ -1,0 +1,81 @@
+"""Eventos corporales de la campaña con la pareja y la pista ya publicadas."""
+from __future__ import annotations
+
+import numpy as np
+
+import campana
+import grafica_pista
+import pista
+import posicion
+import scouting_v2
+from zona_tocado import CFG_PISTA
+
+
+def apoyos(scout, cal, poses):
+    """El centro es exactamente el de scout. Los pies individuales requieren pose medida."""
+    estado = scout["estado"]
+    centro = np.stack([scout["x"], scout["y"]], axis=-1)
+    medidos = estado == scouting_v2.ESTADO_MEDIDO
+    pixeles = np.full((2, *centro.shape), np.nan)
+    for k, lado in zip(*np.nonzero(medidos)):
+        for i, pie in enumerate(posicion._pie_pose(poses["KP"], poses["SC"], k, lado)):
+            if pie is not None:
+                pixeles[i, k, lado] = pie
+    pies = [scouting_v2._proyecta(cal["H"], cal["conf"], p, float(cal["min_conf"]))[0]
+            for p in pixeles]
+    return posicion.resumen_apoyos(centro, *pies, estado, scout["util"])
+
+
+def procesa(clip):
+    ruta = campana.local(clip, "scout")
+    if not ruta.is_file():
+        return None
+    r = pista._pareja_guardada(clip)
+    poses = posicion.carga_poses(clip)
+    if r is None or poses is None:
+        raise ValueError("Revisión de pareja incompatible con las poses")
+    with np.load(ruta, allow_pickle=False) as scout, np.load(
+            campana.local(clip, "pista_h"), allow_pickle=False) as cal:
+        fps = float(scout["fps"])
+        cortes = cal["cortes"]
+        r["mask"] = scout["util"].astype(bool)
+        if len(r["mask"]) != r["T"] or len(cortes) != r["T"]:
+            raise ValueError("Duración de pista incompatible con la pareja")
+        if r["mask"].sum() < 12:
+            return None
+        via = str(cal["via_h"])
+        res = {"_r": r, "_Mk": cal["estabilizacion"]}
+        medidos = scout["estado"] == scouting_v2.ESTADO_MEDIDO
+        ap = apoyos(scout, cal, poses) if medidos.all(1).sum() >= 12 else None
+
+    ruido = {}
+    publicable = False
+    if ap is None:
+        eventos = posicion.eventos_sin_homografia(res, fps, poses)
+        datos = {"C": np.full((r["T"], 2, 2), np.nan)}
+    else:
+        datos = ap
+        eventos = posicion.eventos(ap, r, fps, poses, res=res)
+        ruido = posicion.ruido(ap["C"], r["mask"], fps)
+        fisica = posicion.controles_fisicos(ap, medidos.all(1), CFG_PISTA["width_m"], centrada=True)
+        ruido.update(fisica)
+        # Los controles de movimiento no validan por sí solos la identidad de las marcas.
+        publicable = bool(fisica["pasa_fisica"] and fisica["fisica_completa"] and not ap["cruces"])
+    eventos = [e for e in eventos if not cortes[e["inicio"] + 1:e["fin"] + 1].any()
+               and r["mask"][e["inicio"]:e["fin"] + 1].all()]
+    if ap is None and not eventos:
+        return None
+    extra = {"publicable": publicable, "via_pista": via, "sin_homografia": ap is None,
+             "x_origen_m": 0.0 if ap is not None else None}
+    serie = posicion.serie(eventos, datos, clip, fps, poses, extra=extra)
+    for fila in serie:
+        lado = fila["lado"]
+        tramo = slice(fila["cuadro_inicio"], fila["cuadro_fin"] + 1)
+        fila["pista_medida"] = bool(ap is not None and lado >= 0 and medidos[tramo, lado].all())
+        if not fila["pista_medida"] or fila.get("fisica_evento") is False:
+            fila["publicable"] = False
+    # El origen ya lo fijó la calibración. No recentrar la pista en los tiradores.
+    return grafica_pista.fila_posicion({
+        "res": res, "ap": ap, "ev": eventos, "fps": fps, "ruido": ruido, "serie": serie,
+        "ancla": {"fiable": None}, "publicable": publicable, "puerta_dos_lados": None,
+    }, clip)

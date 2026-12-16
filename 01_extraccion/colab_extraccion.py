@@ -1,9 +1,8 @@
-"""EL CUADERNO DE COLAB, escrito como fichero .py para que se pueda leer en un diff.
+"""Prueba histórica de rendimiento por lotes.
 
-Un `.ipynb` es JSON con la salida incrustada: no se revisa, no se compara entre versiones y crece
-sin que nadie lo mire -- el que hay en el repo viejo pesa **9,0 MB**. Esto son las mismas celdas en
-texto. En Colab se pega cada bloque `# %% CELDA n` en una celda, o se ejecuta entero con
-`%run colab_extraccion.py`.
+Para una campaña nueva abre FencingLy_Colab.ipynb en la raíz del proyecto.
+Este script imprime sus celdas históricas para revisar los experimentos anteriores.
+Usa --ipynb para obtener el cuaderno actual o --ipynb --historico para esta prueba.
 
 UNA COSA QUE CAMBIO Y SIMPLIFICA ESTE CUADERNO. Este fichero se escribio dando por hecho que en
 Windows hacian falta dos venv y que Colab era el caso raro donde todo cabia junto. **Es al reves:
@@ -32,7 +31,9 @@ puerta solo sobre `torch.cuda.is_available()`.
 
 # %% CELDA 1 - entorno, clon e informe de rutas
 CELDA_1 = r"""
-!git clone --depth 1 https://github.com/EXCALOFRIO/FENCINGLY.AI /content/fz 2>/dev/null || true
+from pathlib import Path
+if not Path("/content/fz/fencingly.py").is_file():
+    raise FileNotFoundError("Descomprime EXCALOFRIO/FENCINGLY_PROYECTO en /content/fz antes de empezar")
 !pip -q install -r /content/fz/requirements-colab.txt
 
 import os, sys
@@ -178,7 +179,10 @@ CELDAS = [CELDA_1, CELDA_2, CELDA_3, CELDA_4, CELDA_4B, CELDA_5]
 
 if __name__ == "__main__":
     import sys
-    if "--ipynb" in sys.argv:
+    if "--ipynb" in sys.argv and "--historico" not in sys.argv:
+        from pathlib import Path
+        print((Path(__file__).resolve().parents[1] / "FencingLy_Colab.ipynb").read_text(encoding="utf-8"))
+    elif "--ipynb" in sys.argv:
         import json
         nb = {"cells": [{"cell_type": "code", "metadata": {}, "source": c.strip().splitlines(True),
                          "outputs": [], "execution_count": None} for c in CELDAS],

@@ -239,6 +239,9 @@ def _fase1_cap(cid, ruta, cap, yolo, EP, yolo_redet):
     else:
         ex = {}
         cajas, cuadros, W, H, T, frames = EP.detecta_clip(yolo, cap, cv2, extra=ex)
+        declarados = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        if T and np.isfinite(declarados) and T < round(declarados):
+            raise OSError(f"Vídeo truncado, se leyeron {T} de {round(declarados)} cuadros")
         if not T:
             """UN VIDEO DE 0 CUADROS ES UN VIDEO ROTO, no un clip vacio (2026-10-09). Escribir su
             `revision_` lo daba por hecho y nadie lo volvia a bajar. Sin `det_` ni `revision_`,
@@ -853,13 +856,14 @@ def fase2(clips, video=True):
 
 
 def _fase2_uno(cid, proc, mod, torch, video, ruta_video=None):
-    z = np.load(PRUEBAS / ("revision_%s.npz" % cid), allow_pickle=True)
-    B, pres, tipo, mask = z["B"], z["pres"], z["tipo"], z["mask"]
-    Be = z["Be"] if "Be" in z.files else B
-    W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
-    fps_clip = float(z["fps"]) if "fps" in z.files else 0.0
-    motivo = str(z["motivo"])
-    ruta_video = ruta_video or str(z["video"])
+    with np.load(PRUEBAS / ("revision_%s.npz" % cid), allow_pickle=True) as z:
+        B, pres, tipo, mask = z["B"], z["pres"], z["tipo"], z["mask"]
+        Be = z["Be"] if "Be" in z.files else B
+        W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
+        fps_clip = float(z["fps"]) if "fps" in z.files else 0.0
+        motivo = str(z["motivo"])
+        ruta_video = ruta_video or str(z["video"])
+        ambos = z["ambos"] if "ambos" in z.files else np.float64(float("nan"))
     KP, SC, frames = poses_del_clip(proc, mod, torch, ruta_video, B, pres, mask, W, H, T,
                                     guarda_frames=video)
     nvac = tira_poses_vacias(KP, SC, pres, mask, T)
@@ -880,8 +884,7 @@ def _fase2_uno(cid, proc, mod, torch, video, ruta_video=None):
                         W=W, H=H, T=T, motivo=motivo, video=ruta_video,
                         filtro_vacias=np.array(nvac, dtype="int32"),
                         puntos_min=np.array(PUNTOS_MIN, dtype="int32"),
-                        fps=np.float64(fps_clip), ambos=z["ambos"] if "ambos" in z.files
-                        else np.float64(float("nan")))
+                        fps=np.float64(fps_clip), ambos=ambos, tipo=tipo)
     print("%-34s con LAS DOS poses %4d de %4d utilizables (%.1f %%), inventadas %d, "
           "poses vacias tiradas %d, recortados por pose %d" % (
               cid[:34], dobles, util, 100.0 * dobles / max(util, 1), ninv, nvac, nrec2))

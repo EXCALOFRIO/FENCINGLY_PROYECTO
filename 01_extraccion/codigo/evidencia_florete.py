@@ -12,7 +12,7 @@ HZ = 25
 VENTANA_S = 0.5
 MAX_DESFASE_S = 0.30
 CANALES = ("tronco_x", "tronco_y", "manos_x", "manos_y", "rodillas", "pies",
-           "separacion", "observado")
+           "separacion", "manos_observadas", "observado")
 SIGNO = np.array([1, -1], dtype=np.float32)
 
 
@@ -22,7 +22,7 @@ def luces(filas, fps, total):
     ambiguo = False
     validos = {("roja", "L"): "left", ("verde", "R"): "right"}
     for fila in filas:
-        if not fila.get("canal") and fila.get("cuadro_encendido") in ("", None):
+        if all(fila.get(c) in ("", None) for c in ("canal", "lado", "cuadro_encendido", "t_encendido_s")):
             continue
         lado = validos.get((fila.get("canal"), fila.get("lado")))
         try:
@@ -31,7 +31,8 @@ def luces(filas, fps, total):
         except (KeyError, ValueError, TypeError):
             ambiguo = True
             continue
-        if (not lado or lado in instantes or not f.is_integer() or not 0 < f < total
+        if (not lado or lado in instantes or isinstance(fila["cuadro_encendido"], bool)
+                or not f.is_integer() or not 0 < f < total
                 or not np.isfinite(t) or abs(t * fps - f) > 0.55
                 or str(fila.get("discordante")).lower() not in ("false", "0")):
             ambiguo = True
@@ -67,21 +68,26 @@ def secuencia(kp, sc, origen, mask, alto, fps, ancla):
     caderas = puntos(CADERAS).mean(axis=2)
     tobillos = puntos(TOBILLOS)
     rodillas = puntos(RODILLAS)
-    manos = puntos(MANOS_RAIZ)
     observado &= np.isfinite(alto[k]) & (alto[k] > 1)
+    # La oclusión de una mano no invalida las piernas y el tronco. Los dos
+    # canales de manos solo se interpretan junto a su propia máscara.
+    manos = kp[k][:, :, MANOS_RAIZ, :]
+    confianza = sc[k][:, :, MANOS_RAIZ]
+    manos_ok = observado & np.all((confianza >= 0.3) & np.isfinite(manos).all(-1), axis=-1)
     h = np.where(observado, alto[k], 1)
     # Ambas ranuras tienen el eje horizontal orientado hacia el centro del plano.
     salida[:, :, 0] = (SIGNO * (hombros[..., 0] - caderas[..., 0]) / h).T
     salida[:, :, 1] = ((caderas[..., 1] - hombros[..., 1]) / h).T
     hacia = SIGNO[None, :, None] * (manos[..., 0] - hombros[..., None, 0])
-    salida[:, :, 2] = (hacia.max(axis=-1) / h).T
-    salida[:, :, 3] = ((manos[..., 1].mean(axis=2) - hombros[..., 1]) / h).T
+    salida[:, :, 2] = np.where(manos_ok, hacia.max(axis=-1) / h, 0).T
+    salida[:, :, 3] = np.where(manos_ok, (manos[..., 1].mean(axis=2) - hombros[..., 1]) / h, 0).T
     salida[:, :, 4] = (np.ptp(rodillas[..., 0], axis=2) / h).T
     salida[:, :, 5] = (np.ptp(tobillos[..., 0], axis=2) / h).T
     ambos = observado.all(axis=1)
     separacion = np.abs(caderas[:, 1, 0] - caderas[:, 0, 0]) / h.mean(axis=1)
     salida[:, :, 6] = np.where(ambos, separacion, 0)
-    salida[:, :, 7] = observado.T
+    salida[:, :, -2] = manos_ok.T
+    salida[:, :, -1] = observado.T
     salida[~observado.T] = 0
     return salida
 
@@ -147,9 +153,16 @@ def cargar(p):
         v = z["ventana"]
         ancla = int(z["ancla"])
         lectura = str(z["lectura"])
-        cobertura = serie[..., -1].mean(axis=1).min()
-        reciente = serie[:, -12:, -1].mean(axis=1).min()
+        if (serie.shape != (2, PASOS, len(CANALES)) or v.shape != (2, 2)
+                or lectura not in ("sin_luces", "ambiguas", "left", "right", "dos")
+                or not np.isin(serie[..., -2:], (0, 1)).all()
+                or np.any(serie[..., -2] > serie[..., -1])):
+            raise ValueError(f"Formato temporal incompatible en {p.name}")
+        ambos = serie[..., -1].min(axis=0)
+        cobertura = ambos.mean()
+        reciente = ambos[-12:].mean()
         return {"serie": serie, "ventana": v, "lectura": lectura,
                 "ancla": ancla if ancla >= 0 else None, "cobertura": float(cobertura),
+                "cobertura_manos": float(serie[..., -2].min(axis=0).mean()),
                 "apta_ventana": bool(z["hay_velocidad"]) and bool(np.isfinite(v).all()),
                 "apta_serie": bool(cobertura >= 0.5 and reciente >= 0.75 and np.isfinite(serie).all())}
