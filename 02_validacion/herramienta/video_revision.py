@@ -265,8 +265,10 @@ def _fase1_cap(cid, ruta, cap, yolo, EP, yolo_redet):
     gris = [cv2.cvtColor(cv2.resize(f, (160, 90)), cv2.COLOR_BGR2GRAY).astype("float32")
             for f in frames]
     r = EP.procesa(cajas, cuadros, W, H, T, yolo=yolo_redet or yolo, frames=frames, gris=gris)
+    from luces_v2.video import mascara_cortes
+    cortes = mascara_cortes(ruta, T, frames)
     _savez_atomico(PRUEBAS / ("revision_%s.npz" % cid),
-                        cajas=cajas, cuadros=cuadros,
+                        cajas=cajas, cuadros=cuadros, cortes=cortes,
                         B=r["B"], Be=r["Be"], pres=r["pres"], tipo=r["tipo"], mask=r["mask"],
                         W=W, H=H, T=T, motivo=r["motivo"], video=ruta,
                         tramos=np.array(r["tramos"], dtype="int32").reshape(-1, 2),
@@ -717,7 +719,18 @@ def recorta_por_poses(pres, mask):
     return nueva, int(mask.sum()) - int(nueva.sum())
 
 
-def inventa_poses(KP, SC, pres, mask, T):
+def _anclas_por_plano(pres, mask, cortes):
+    """Solo observaciones del mismo tramo útil y de la misma cámara."""
+    from scouting_v2 import tramos
+
+    for tramo in tramos(mask, cortes):
+        for lado in (0, 1):
+            anclas = np.flatnonzero(pres[tramo, lado]) + tramo.start
+            if len(anclas):
+                yield lado, tramo, anclas
+
+
+def inventa_poses(KP, SC, pres, mask, T, cortes=None):
     """QUE HACE: rellena las poses que faltan, y deja dicho como se ha rellenado cada una.
 
     DOS CASOS, y no son lo mismo:
@@ -745,26 +758,20 @@ def inventa_poses(KP, SC, pres, mask, T):
     distinto una pose interpolada de 1 cuadro y una de 66, y para eso necesita el numero, no un
     booleano que ya escogio alguien por el.
     """
-    origen = np.where(pres, 0, -1).astype("int8")
+    origen = np.where(pres & mask[:, None], 0, -1).astype("int8")
     hueco = np.zeros_like(origen, dtype="int16")
-    for lado in (0, 1):
-        hay = np.nonzero(pres[:, lado] & mask)[0]
-        if not len(hay):
-            continue
-        for k in range(T):
-            if pres[k, lado] or not mask[k]:
-                continue
-            ant = hay[hay < k]
-            pos = hay[hay > k]
-            if len(ant) and len(pos):
-                a, b = int(ant[-1]), int(pos[0])
+    for lado, tramo, hay in _anclas_por_plano(pres, mask, cortes):
+        for k in np.flatnonzero(~pres[tramo, lado]) + tramo.start:
+            i = np.searchsorted(hay, k)
+            if 0 < i < len(hay):
+                a, b = hay[i - 1], hay[i]
                 t = (k - a) / float(b - a)
                 KP[k, lado] = (1 - t) * KP[a, lado] + t * KP[b, lado]
                 SC[k, lado] = np.minimum(SC[a, lado], SC[b, lado])
                 origen[k, lado] = 1
                 hueco[k, lado] = b - a - 1
             else:
-                anc = int(ant[-1]) if len(ant) else int(pos[0])
+                anc = hay[0] if i == 0 else hay[-1]
                 KP[k, lado] = KP[anc, lado]
                 SC[k, lado] = SC[anc, lado]
                 origen[k, lado] = 2
@@ -772,7 +779,7 @@ def inventa_poses(KP, SC, pres, mask, T):
     return KP, SC, origen, hueco
 
 
-def valida_inventadas(KP, SC, pres, mask, T, paso=7):
+def valida_inventadas(KP, SC, pres, mask, T, paso=7, cortes=None):
     """QUE HACE: mide el error de inventar una pose, ESCONDIENDO poses que si se conocen.
 
     Es la unica forma de poner un numero a una pose inventada: se tapa un cuadro cuya pose esta
@@ -784,8 +791,7 @@ def valida_inventadas(KP, SC, pres, mask, T, paso=7):
     asi que promediarlos taparia el error de lo que si importa.
     """
     errs, errs_rel = [], []
-    for lado in (0, 1):
-        hay = np.nonzero(pres[:, lado] & mask)[0]
+    for lado, _, hay in _anclas_por_plano(pres, mask, cortes):
         for i in range(1, len(hay) - 1, paso):
             a, k, b = int(hay[i - 1]), int(hay[i]), int(hay[i + 1])
             if b - a < 2:
@@ -860,16 +866,20 @@ def _fase2_uno(cid, proc, mod, torch, video, ruta_video=None):
         B, pres, tipo, mask = z["B"], z["pres"], z["tipo"], z["mask"]
         Be = z["Be"] if "Be" in z.files else B
         W, H, T = int(z["W"]), int(z["H"]), int(z["T"])
+        cortes = z["cortes"] if "cortes" in z else None
         fps_clip = float(z["fps"]) if "fps" in z.files else 0.0
         motivo = str(z["motivo"])
         ruta_video = ruta_video or str(z["video"])
         ambos = z["ambos"] if "ambos" in z.files else np.float64(float("nan"))
+    if cortes is None:
+        from luces_v2.video import mascara_cortes
+        cortes = mascara_cortes(ruta_video, T)
     KP, SC, frames = poses_del_clip(proc, mod, torch, ruta_video, B, pres, mask, W, H, T,
                                     guarda_frames=video)
     nvac = tira_poses_vacias(KP, SC, pres, mask, T)
     mask, nrec2 = recorta_por_poses(pres, mask)
-    val = valida_inventadas(KP, SC, pres, mask, T)
-    KP, SC, origen, hueco = inventa_poses(KP, SC, pres, mask, T)
+    val = valida_inventadas(KP, SC, pres, mask, T, cortes=cortes)
+    KP, SC, origen, hueco = inventa_poses(KP, SC, pres, mask, T, cortes=cortes)
     ninv = int(((origen == 1) | (origen == 2)).sum())
     dobles = int(((origen[mask] >= 0).sum(axis=1) == 2).sum())
     util = int(mask.sum())
@@ -880,7 +890,7 @@ def _fase2_uno(cid, proc, mod, torch, video, ruta_video=None):
     que `origen` y `tipo`: el dato lleva escrito como se obtuvo."""
     _savez_atomico(PRUEBAS / ("poses_%s.npz" % cid),
                         KP=KP, SC=SC, origen=origen, hueco=hueco,
-                        B=B, Be=Be, pres=pres, mask=mask,
+                        B=B, Be=Be, pres=pres, mask=mask, cortes=cortes,
                         W=W, H=H, T=T, motivo=motivo, video=ruta_video,
                         filtro_vacias=np.array(nvac, dtype="int32"),
                         puntos_min=np.array(PUNTOS_MIN, dtype="int32"),

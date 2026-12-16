@@ -8,7 +8,7 @@ import grafica_pista
 import pista
 import posicion
 import scouting_v2
-from zona_tocado import CFG_PISTA
+from zona_tocado import CFG_PISTA, a_halpe, apoyos_pies
 
 
 def apoyos(scout, cal, poses):
@@ -17,10 +17,9 @@ def apoyos(scout, cal, poses):
     centro = np.stack([scout["x"], scout["y"]], axis=-1)
     medidos = estado == scouting_v2.ESTADO_MEDIDO
     pixeles = np.full((2, *centro.shape), np.nan)
+    puntos = a_halpe(poses["KP"], poses["SC"])
     for k, lado in zip(*np.nonzero(medidos)):
-        for i, pie in enumerate(posicion._pie_pose(poses["KP"], poses["SC"], k, lado)):
-            if pie is not None:
-                pixeles[i, k, lado] = pie
+        pixeles[:, k, lado] = apoyos_pies(puntos[k, lado])
     pies = [scouting_v2._proyecta(cal["H"], cal["conf"], p, float(cal["min_conf"]))[0]
             for p in pixeles]
     return posicion.resumen_apoyos(centro, *pies, estado, scout["util"])
@@ -43,6 +42,10 @@ def procesa(clip):
             raise ValueError("Duración de pista incompatible con la pareja")
         if r["mask"].sum() < 12:
             return None
+        sin_anclas = scouting_v2.rellenos_sin_anclas(poses["origen"], r["mask"], cortes)
+        poses["origen"][sin_anclas] = -1
+        poses["KP"][sin_anclas] = np.nan
+        poses["SC"][sin_anclas] = 0
         via = str(cal["via_h"])
         res = {"_r": r, "_Mk": cal["estabilizacion"]}
         medidos = scout["estado"] == scouting_v2.ESTADO_MEDIDO
@@ -73,8 +76,7 @@ def procesa(clip):
         lado = fila["lado"]
         tramo = slice(fila["cuadro_inicio"], fila["cuadro_fin"] + 1)
         fila["pista_medida"] = bool(ap is not None and lado >= 0 and medidos[tramo, lado].all())
-        if not fila["pista_medida"] or not fila["pose_fiable"] or fila.get("fisica_evento") is False:
-            fila["publicable"] = False
+        fila["publicable"] = publicable and all(fila.get(k) is True for k in campana.CONTROLES_EVENTO)
     # El origen ya lo fijó la calibración. No recentrar la pista en los tiradores.
     return grafica_pista.fila_posicion({
         "res": res, "ap": ap, "ev": eventos, "fps": fps, "ruido": ruido, "serie": serie,

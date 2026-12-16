@@ -152,6 +152,11 @@ def extraer(video, poses, luces_csv, salida):
         desde, cuadros = plano_previo(video, fps, ancla)
         mask, origen, cajas = z["mask"].astype(bool), z["origen"], z["B"]
         if desde is not None:
+            if "cortes" in z:
+                cortes = np.flatnonzero(z["cortes"][desde:ancla + 1])
+                if len(cortes):
+                    desde += int(cortes[-1])
+                    cuadros = cuadros[int(cortes[-1]):]
             mask[:desde] = False
         origen[(~z["pres"].astype(bool)) & np.isin(origen, (0, 3))] = -1
         alto = (cajas[..., 3] - cajas[..., 1]) * int(z["H"])

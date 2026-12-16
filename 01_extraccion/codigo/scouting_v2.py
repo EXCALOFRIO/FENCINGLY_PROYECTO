@@ -208,6 +208,18 @@ def tramos(util, cortes):
         yield slice(a, b + 1)
 
 
+def rellenos_sin_anclas(origen, util, cortes):
+    """Descarta poses antiguas que usaron anclas de otro plano o tramo de seguimiento."""
+    observado = np.isin(origen, (0, 3))
+    sin_anclas = np.isin(origen, (1, 2))
+    for tramo in tramos(util, cortes):
+        antes = np.logical_or.accumulate(observado[tramo], axis=0)
+        despues = np.logical_or.accumulate(observado[tramo][::-1], axis=0)[::-1]
+        interpolado = origen[tramo] == 1
+        sin_anclas[tramo] &= ~np.where(interpolado, antes & despues, antes | despues)
+    return sin_anclas
+
+
 def mediciones(H, conf, pies, min_conf, fps, util, cortes):
     xy, mot = _proyecta(H, conf, pies, min_conf)
     xy[~util] = np.nan

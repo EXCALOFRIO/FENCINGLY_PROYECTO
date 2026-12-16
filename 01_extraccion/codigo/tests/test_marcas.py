@@ -23,6 +23,26 @@ class Marcas(unittest.TestCase):
         hip, = PL.hipotesis_central(self.obs, self.pies, self.altura, Z.CFG_PISTA)
         np.testing.assert_allclose(PL.to_m(hip[1], self.pies), [[-1, 0], [1, 0]], atol=1e-5)
 
+    def test_paneo_uniforme_no_acumula_perspectiva_y_conserva_zoom(self):
+        puntos = np.float32([(x, y) for x in range(40, 640, 80) for y in range(50, 350, 80)])
+        movidos = puntos + np.float32([5, -2])
+        movidos[::6] += 20
+        G, n = PL.movimiento_camara(puntos, movidos, paneo=True)
+        np.testing.assert_array_equal(G, [[1, 0, 5], [0, 1, -2], [0, 0, 1]])
+        self.assertEqual(n, 26)
+        G, _ = PL.movimiento_camara(puntos, puntos * 1.08, paneo=True)
+        np.testing.assert_allclose(G, np.diag([1.08, 1.08, 1]), atol=1e-4)
+
+    def test_pies_independientes_sin_duplicar_un_apoyo_ausente(self):
+        k = np.zeros((26, 3), np.float32)
+        k[20], k[24] = [10, 30, 1], [20, 40, 1]
+        k[15] = [3, 55, 1]
+        np.testing.assert_array_equal(Z.apoyo(k), [15, 35])
+        self.assertTrue(np.isnan(Z.apoyos_pies(k)[1]).all())
+        k[16] = [45, 37, .9]
+        np.testing.assert_array_equal(Z.apoyos_pies(k), [[15, 35], [45, 37]])
+        np.testing.assert_array_equal(Z.apoyo(k), [30, 36])
+
     def test_rechaza_escala_color_y_centro_incompatibles(self):
         self.assertFalse(PL.hipotesis_central(self.obs, self.pies, self.altura / 2, Z.CFG_PISTA))
         self.obs.polarity[1] = -1
@@ -40,6 +60,26 @@ class Marcas(unittest.TestCase):
         self.assertEqual(cal["cortes"].tolist(), [True, False, True, False, False, False])
         self.assertTrue(np.isnan(cal["H"][:2]).all())
         self.assertTrue(np.isfinite(cal["H"][2:]).all())
+
+    def test_asocia_por_el_peor_extremo_y_rechaza_polaridades_ambiguas(self):
+        H, _ = PL.ajusta_centrales(self.marcas, 1.5)
+        falsa = self.marcas[1] + [[-32, 0], [32, 0]]
+        obs = PL.FrameObs(trans=[falsa, *self.marcas], polarity=[1, 1, 1, 1])
+        elegidas, xs = PL.identifica_centrales(H, obs, Z.CFG_PISTA)
+        np.testing.assert_array_equal(elegidas, self.marcas)
+        self.assertEqual(xs, [-2, 0, 2])
+        obs.polarity = [-1, -1, 1, 1]
+        self.assertEqual(PL.identifica_centrales(H, obs, Z.CFG_PISTA), ([], []))
+
+    def test_ajuste_con_seis_extremos_controlados(self):
+        self.marcas[1][:, 0] += 4
+        H, _ = PL.ajusta_centrales(self.marcas, 1.5)
+        # La recta central contribuye al ajuste después del contraste independiente.
+        self.assertLess(abs(PL.to_m(H, self.marcas[1])[0, 0]), .04)
+        self.marcas[1][0, 0] += 24
+        self.assertIsNone(PL.ajusta_centrales(self.marcas, 1.5)[0])
+        self.marcas[1] = self.marcas[1][::-1]
+        self.assertIsNone(PL.ajusta_centrales(self.marcas, 1.5)[0])
 
     def test_sin_interpolar_a_traves_de_un_corte(self):
         xy = np.zeros((5, 2, 2))

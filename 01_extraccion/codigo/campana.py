@@ -32,8 +32,9 @@ SALIDAS = {
 ETAPAS = tuple(SALIDAS)
 # La versión del estado describe su estructura. Cada etapa tiene además su
 # propia revisión de cálculo, para conservar las detecciones y las poses caras.
-REVISION = {"luces": 3, "pista": 6, "eventos": 3}
+REVISION = {"luces": 3, "pista": 8, "eventos": 4}
 NPZ = {"revision", "detx", "poses", "pista_h", "scout", "movimiento"}
+CONTROLES_EVENTO = ("lado_valido", "pose_fiable", "pista_medida", "fisica_evento")
 
 
 def sha256(p):
@@ -57,11 +58,12 @@ def entorno():
     return versiones
 
 
-def prepara_json(p, datos):
+def prepara_json(p, datos, *, compacto=False):
     p.parent.mkdir(exist_ok=True, parents=True)
     temporal = p.with_name(p.name + ".part")
     with temporal.open("w", encoding="utf-8") as f:
-        json.dump(datos, f, ensure_ascii=False, allow_nan=False, indent=2)
+        formato = {"separators": (",", ":")} if compacto else {"indent": 2}
+        json.dump(datos, f, ensure_ascii=False, allow_nan=False, **formato)
         f.write("\n")
     return temporal
 

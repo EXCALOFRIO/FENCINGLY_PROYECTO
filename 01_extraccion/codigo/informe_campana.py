@@ -15,11 +15,13 @@ import catalogo
 import evidencia_florete as EV
 import rutas as RU
 import scouting
+from etiquetador import CADERAS, CODOS, HOMBROS, MANOS_RAIZ, RODILLAS, TOBILLOS
 
 FORMATO = "fencingly.campana/1"
-GRUPOS = ("inicio", "rival_inicia", "neutro", "campo_propio", "centro", "campo_rival")
+GRUPOS = ("inicio", "rival_inicia", "neutro", "campo_propio", "centro", "campo_rival",
+          "ventaja", "empate", "desventaja")
+ARTICULACIONES = HOMBROS + CODOS + MANOS_RAIZ + CADERAS + RODILLAS + TOBILLOS
 GESTOS = ("marcha", "romper", "fondo", "alto")
-COLUMNAS_EVENTOS = ["ultimo_gesto_pies", "s_utiles", "escala_publicable"]
 CLAVES = ["clip", "lado"]
 
 
@@ -34,13 +36,29 @@ def leer_csv(p):
         return list(csv.DictReader(f))
 
 
-def trayectoria(d, ancla):
-    """Muestras a 8 Hz, más el ancla exacta. El eje de imagen se expresa en porcentaje."""
+def pose_visor(z, pasos, observado):
+    """Solo articulaciones observadas. Coordenadas en píxeles y confianza bruta del detector."""
+    ancho, alto = int(z["W"]), int(z["H"])
+    kp = z["KP"][pasos][:, :, ARTICULACIONES]
+    sc = z["SC"][pasos][:, :, ARTICULACIONES]
+    visibles = (observado[pasos, :, None] & np.isfinite(sc) & (sc >= 0.3)
+                & (kp >= 0).all(-1) & (kp < [ancho, alto]).all(-1))
+    puntos = np.concatenate((kp, sc[..., None]), axis=-1).astype(float)
+    puntos[:, :, :, :2] = np.round(puntos[:, :, :, :2], 1)
+    puntos[:, :, :, 2] = np.round(puntos[:, :, :, 2], 3)
+    resultado = puntos.astype(object)
+    resultado[~visibles] = None
+    return {"width": ancho, "height": alto, "frames": resultado.tolist()}
+
+
+def trayectoria(d, instantes, incluir_muestras=True):
+    """Hasta 8 Hz más las luces, movimientos y cortes. El eje de imagen se da en porcentaje."""
     with np.load(C.archivo(d, "poses"), allow_pickle=False) as z:
         fps = float(z["fps"])
         mask, origen, cajas = z["mask"], z["origen"], z["B"]
         observado = mask[:, None] & np.isin(origen, (0, 3)) & z["pres"]
         tipo = z["tipo"] if "tipo" in z else None
+        cortes = np.flatnonzero(z["cortes"]).tolist() if "cortes" in z else []
     if tipo is None:
         with np.load(C.archivo(d, "revision"), allow_pickle=False) as revision:
             tipo = revision["tipo"]
@@ -54,13 +72,14 @@ def trayectoria(d, ancla):
     estado = np.full((t, 2), -1, dtype=np.int8)
     apoyo = np.full_like(estado, -1)
     calibrada = np.zeros(t, bool)
-    cortes = []
     if "scout" in C.leer(d)["etapas"]["pista"]["archivos"]:
         with np.load(C.archivo(d, "pista_h"), allow_pickle=False) as pista:
             apoyo[:] = pista["apoyo_origen"]
             import scouting_v2
             calibrada = scouting_v2.homografias_validas(pista["H"], pista["conf"], pista["min_conf"]) & mask
-            cortes = np.flatnonzero(pista["cortes"]).tolist()
+            cambios = pista["cortes"]
+            cortes = np.flatnonzero(cambios).tolist()
+            origen[scouting_v2.rellenos_sin_anclas(origen, mask, cambios)] = -1
         with np.load(C.archivo(d, "scout"), allow_pickle=False) as z:
             n = len(z["x"])
             if n > t or not np.isclose(z["fps"], fps):
@@ -69,76 +88,93 @@ def trayectoria(d, ancla):
         # En salidas antiguas el apoyo de una pose rellenada podía parecer medido.
         medido = observado & np.isin(apoyo, (0, 3)) & calibrada[:, None]
         estado[(estado == 0) & ~medido] = -1
-        estado[~np.isfinite(metros) | ~mask[:, None]] = -1
+        estado[~np.isfinite(metros) | ~calibrada[:, None]] = -1
         metros[estado == -1] = np.nan
     dobles = (estado == 0).all(1)
     sep = metros[dobles, 1] - metros[dobles, 0]
-    pasos = set(range(0, t, max(1, round(fps / 8), math.ceil(t / 160))))
-    pasos.add(t - 1)
-    pasos.update(cortes)
-    if ancla is not None:
-        pasos.add(ancla)
-    serie = []
-    procedencia = []
-    for k in sorted(pasos):
-        serie.append([k, numero(imagen[k, 0], 2), numero(imagen[k, 1], 2),
-                      numero(metros[k, 0]), numero(metros[k, 1]),
-                      int(estado[k, 0]), int(estado[k, 1])])
-        procedencia.append([*origen[k].tolist(), *apoyo[k].tolist(), bool(calibrada[k])])
-    return {
+    resumen = {
         "fps": fps, "cuadros": t, "utiles": int(mask.sum()),
         "poses_observadas": int(observado.all(1).sum()),
         "pista_medida": int(dobles.sum()),
         "separacion_m": numero(np.median(sep)) if len(sep) else None,
         "pista_interpolada": int(((estado >= 0).all(1) & ~dobles).sum()),
-        "con_homografia": int(calibrada.sum()),
-        "serie": serie, "procedencia": procedencia, "cortes": cortes,
+        "con_homografia": int(calibrada.sum()), "cortes": cortes,
     }
+    if not incluir_muestras:
+        return resumen
+    regulares = range(0, t, max(1, round(fps / 8), math.ceil(t / 160)))
+    pasos = sorted(set(regulares).union(cortes, instantes, [t - 1]))
+    if pasos[0] < 0 or pasos[-1] >= t:
+        raise ValueError("Instante fuera de la duración del vídeo")
+    serie = []
+    procedencia = []
+    for k in pasos:
+        serie.append([k, numero(imagen[k, 0], 2), numero(imagen[k, 1], 2),
+                      numero(metros[k, 0]), numero(metros[k, 1]),
+                      int(estado[k, 0]), int(estado[k, 1])])
+        procedencia.append([*origen[k].tolist(), *apoyo[k].tolist(), bool(calibrada[k])])
+    with np.load(C.archivo(d, "poses"), allow_pickle=False) as z:
+        resumen.update(serie=serie, procedencia=procedencia, pose=pose_visor(z, pasos, observado))
+    return resumen
 
 
-def eventos(d, etapas, ancla, cortes):
+def evento_publicable(fila):
+    """Las campañas anteriores podían heredar la aprobación del clip completo."""
+    return fila.get("publicable") == "True" and all(
+        fila.get(k) == "True" for k in C.CONTROLES_EVENTO)
+
+
+def eventos(d, etapas, ancla, cortes, serie):
     """Último movimiento de pies por lado con escala, posición y pose fiables."""
     if etapas["eventos"]["resultado"] == "sin_eventos":
         return [], {"sin_eventos": True}
     pc, = leer_csv(C.archivo(d, "posicion_clip"))
-    serie = leer_csv(C.archivo(d, "serie_eventos"))
+    controles = {k: pc[k] == "True" if pc.get(k) in ("True", "False") else None
+                 for k in ("pasa_dpies", "pasa_transv", "pasa_fuera", "fisica_completa")}
+    escala = pc["publicable"] == "True" and all(controles.values())
+    aptos = [e for e in serie if evento_publicable(e)] if escala else []
     salida = []
     desde = max((k for k in cortes if ancla is not None and k <= ancla), default=0)
     for lado in (0, 1):
-        validos = [e for e in serie if ancla is not None and int(e["cuadro_fin"]) <= ancla
+        validos = [e for e in aptos if ancla is not None and int(e["cuadro_fin"]) <= ancla
                    and int(e["cuadro_inicio"]) >= desde
-                   and e["lado"] == str(lado) and e["tipo"] in GESTOS
-                   and e["lado_valido"] == "True" and e["pose_fiable"] == "True"
-                   and e["publicable"] == "True"]
+                   and e["lado"] == str(lado) and e["tipo"] in GESTOS]
         gesto = max(validos, key=lambda e: int(e["cuadro_inicio"]))["tipo"] if validos else None
         salida.append({"clip": d.name, "lado": lado, "s_utiles": float(pc["s_utiles"] or "nan"),
-                       "escala_publicable": pc["publicable"] == "True",
-                       "ultimo_gesto_pies": gesto if pc["publicable"] == "True" else None})
-    controles = {k: pc[k] == "True" if pc.get(k) in ("True", "False") else None
-                 for k in ("pasa_dpies", "pasa_transv", "pasa_fuera", "fisica_completa")}
+                       "escala_publicable": escala, "ultimo_gesto_pies": gesto})
     controles["eventos"] = len(serie)
     controles["eventos_medidos"] = sum(e.get("pista_medida") == "True" for e in serie)
-    controles["eventos_publicables"] = sum(e.get("publicable") == "True" for e in serie)
+    # El visor resume todo el clip. Solo el último gesto para los perfiles se limita al ancla.
+    controles["eventos_publicables"] = len(aptos)
     return salida, controles
 
 
-def detalle(d, datos, m, predictor):
+def detalle(d, datos, m, predictor, incluir_muestras=True):
     from modelo_florete import estimar, particion
 
     e = EV.cargar(C.archivo(d, "movimiento"))
     pred = estimar(e, predictor)
     zona, = leer_csv(C.archivo(d, "zona"))
-    resumen = trayectoria(d, e["ancla"])
     encendidos = [None, None]
     if e["ancla"] is not None:
         for luz in leer_csv(C.archivo(d, "lights")):
             if luz.get("lado") in ("L", "R"):
                 encendidos[int(luz["lado"] == "R")] = int(float(luz["cuadro_encendido"]))
-    gestos, controles = eventos(d, datos["etapas"], e["ancla"], resumen["cortes"])
+    serie = []
+    if datos["etapas"]["eventos"]["resultado"] != "sin_eventos":
+        serie = leer_csv(C.archivo(d, "serie_eventos"))
+    pasos = [f for f in serie if f["tipo"] in GESTOS and f["lado"] in ("0", "1")]
+    instantes = [k for k in encendidos if k is not None] + [int(f["cuadro_inicio"]) for f in pasos]
+    resumen = trayectoria(d, instantes, incluir_muestras)
+    gestos, controles = eventos(d, datos["etapas"], e["ancla"], resumen["cortes"], serie)
+    escala = bool(gestos and gestos[0]["escala_publicable"])
+    movimientos = [{"tipo": f["tipo"], "lado": int(f["lado"]), "inicio": int(f["cuadro_inicio"]),
+                    "fin": int(f["cuadro_fin"]), "publicable": escala and evento_publicable(f)}
+                   for f in pasos]
     resumen.update(
         id=d.name, torneo=datos["torneo"], lectura=e["lectura"], ancla=e["ancla"],
-        sha256_video=datos["sha256_video"], controles=controles,
-        encendidos=encendidos, escala_publicable=bool(gestos and gestos[0]["escala_publicable"]),
+        sha256_video=datos["sha256_video"], controles=controles, movimientos=movimientos,
+        encendidos=encendidos, escala_publicable=escala,
         zona_estimada=zona.get("zona") or None,
         cuadro_zona=int(zona["cuadro_usado"]) if zona.get("cuadro_usado") else None,
         modalidad=m.event_type if m is not None else None,
@@ -181,7 +217,7 @@ def campana(raiz, man, predictor, limite, filtro):
             m = None if propio else indice.loc[d.name]
             if m is not None and m.torneo != datos["torneo"]:
                 raise ValueError(f"El torneo ha cambiado en el catálogo para {d.name}")
-            r, movimientos = detalle(d, datos, m, predictor)
+            r, movimientos = detalle(d, datos, m, predictor, len(detalles) < limite)
             gestos.extend(movimientos)
             medidas.append({"clip": d.name, "lectura": r["lectura"], "ancla": r["ancla"],
                             "via_luz": r["via_luz"], "via_pista": r["via_pista"],
@@ -227,6 +263,14 @@ def lados(man):
         parte["campo_propio"] = man.strip_location.isin([yo + "_half", yo + "_warning_box"])
         parte["campo_rival"] = man.strip_location.isin([rival + "_half", rival + "_warning_box"])
         parte["centro"] = man.strip_location.eq("middle")
+        # El marcador del catálogo es posterior al punto. Excluir relevos y lecturas imposibles.
+        propio = parte.marcador_propio - man.touch.eq(etiqueta).astype(int)
+        otro = parte.marcador_rival - man.touch.eq("right" if lado == 0 else "left").astype(int)
+        valido = (man.event_type.eq("individual") & parte.decidido
+                  & propio.between(0, 14) & otro.between(0, 14)).fillna(False)
+        parte["ventaja"] = valido & (propio > otro)
+        parte["empate"] = valido & (propio == otro)
+        parte["desventaja"] = valido & (propio < otro)
         partes.append(parte)
     df = pd.concat(partes, ignore_index=True).sort_values(CLAVES, ignore_index=True)
     if len(df):
@@ -312,13 +356,13 @@ def exportar(args):
         if args.modelo:
             raise SystemExit("El modelo necesita las mediciones de una campaña")
         if args.fuente == "historico":
-            original = pd.read_csv(RU.DATOS / "scouting/clip_tirador.csv", low_memory=False)
-            original = original.loc[original.arma.eq("foil")].copy()
-            original.loc[~(original.lado_valido & original.escala_publicable),
-                         "ultimo_gesto_pies"] = None
+            # El resumen histórico solo certifica la escala por clip. Su último gesto
+            # carece de controles por evento y de posición temporal respecto a las luces.
+            original = pd.read_csv(RU.DATOS / "scouting/clip_tirador.csv",
+                                   usecols=CLAVES + ["arma", "s_utiles", "escala_publicable", "lado_valido"])
+            original = original.loc[original.arma.eq("foil")].drop(columns="arma")
             filas = lados(man.loc[man.clip_id.isin(original["clip"])])
-            filas = filas.merge(original[CLAVES + COLUMNAS_EVENTOS], on=CLAVES, how="left",
-                                validate="one_to_one")
+            filas = filas.merge(original, on=CLAVES, how="left", validate="one_to_one")
         else:
             filas = lados(man)
         cuenta["completos"] = int(filas["clip"].nunique())
@@ -341,7 +385,7 @@ def exportar(args):
             tmp = p.with_suffix(".csv.part")
             df.to_csv(tmp, index=False)
             archivos.append((tmp, p))
-        temporal = C.prepara_json(destino / "visor.json", visor)
+        temporal = C.prepara_json(destino / "visor.json", visor, compacto=True)
         for tmp, p in archivos:
             tmp.replace(p)
         temporal.replace(destino / "visor.json")

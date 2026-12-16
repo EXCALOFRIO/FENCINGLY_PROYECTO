@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 import torch
 
 import fencingly  # añade los módulos del proyecto hasta en el lanzador de unittest
@@ -118,7 +119,111 @@ class Recuperacion(unittest.TestCase):
         self.assertEqual((self.args.trabajo / "videos" / temporal.name).read_bytes(), b"video")
 
 
+class Planos(unittest.TestCase):
+    def test_recuperar_cortes_de_una_pareja_anterior_sin_repetir_detectores(self):
+        from luces_v2.video import Clip, mascara_cortes
+
+        frames = np.zeros((6, 90, 160, 3), np.uint8)
+        frames[3:] = 255
+        esperado = [False, False, False, True, False, False]
+        np.testing.assert_array_equal(mascara_cortes("demo", 6, frames), esperado)
+        with patch.object(Clip, "__init__", return_value=None), patch.object(
+                Clip, "frames", return_value=list(enumerate(frames))):
+            np.testing.assert_array_equal(mascara_cortes("demo", 6), esperado)
+            with self.assertRaises(OSError):
+                mascara_cortes("demo", 7)
+
+    def test_interpolar_y_validar_solo_con_anclas_del_mismo_tramo(self):
+        import video_revision as VR
+        import scouting_v2 as SV
+
+        t = 10
+        kp = np.full((t, 2, 12, 2), np.nan, np.float32)
+        sc = np.zeros((t, 2, 12), np.float32)
+        pres = np.zeros((t, 2), bool)
+        mask = np.ones(t, bool)
+        mask[7] = False
+        cortes = np.zeros(t, bool)
+        cortes[4] = True
+        for k in (0, 2, 6, 8):
+            pres[k, 0] = True
+            kp[k, 0] = k
+            sc[k, 0] = 1
+        pres[2, 1] = True
+        kp[2, 1] = 5
+        sc[2, 1] = 1
+        self.assertIsNone(VR.valida_inventadas(kp, sc, pres, mask, t, paso=1, cortes=cortes))
+        kp, sc, origen, hueco = VR.inventa_poses(kp, sc, pres, mask, t, cortes)
+        np.testing.assert_array_equal(origen[:, 0], [0, 1, 0, 2, 2, 2, 0, -1, 0, 2])
+        np.testing.assert_array_equal(hueco[:, 0], [0, 1, 0, 1, 2, 1, 0, 0, 0, 1])
+        np.testing.assert_array_equal(kp[:7, 0, 0, 0], [0, 1, 2, 2, 6, 6, 6])
+        self.assertTrue((origen[4:, 1] == -1).all())
+        self.assertTrue(np.isnan(kp[4:, 1]).all())
+        self.assertFalse(SV.rellenos_sin_anclas(origen, mask, cortes).any())
+        # Las campañas anteriores podían rellenar desde el otro lado del corte.
+        origen[3:6, 0] = 1
+        origen[4:7, 1] = 2
+        fuera = SV.rellenos_sin_anclas(origen, mask, cortes)
+        np.testing.assert_array_equal(np.flatnonzero(fuera[:, 0]), [3, 4, 5])
+        np.testing.assert_array_equal(np.flatnonzero(fuera[:, 1]), [4, 5, 6])
+
+
 class Informe(unittest.TestCase):
+    def test_ultimo_gesto_requiere_controles_de_clip_y_de_evento_en_el_mismo_plano(self):
+        escala = dict(publicable="True", s_utiles="2", pasa_dpies="True", pasa_transv="True",
+                      pasa_fuera="True", fisica_completa="True")
+        gesto = dict(lado="0", tipo="marcha", cuadro_inicio="12", cuadro_fin="18",
+                     lado_valido="True", pose_fiable="True", pista_medida="True",
+                     fisica_evento="True", publicable="True")
+        otro = dict(gesto, tipo="alto", cuadro_inicio="22", cuadro_fin="28")
+        previo = dict(gesto, lado="1", cuadro_inicio="1", cuadro_fin="8")
+        serie = [gesto, dict(otro, cuadro_fin="31"), previo]
+        for campo in ("publicable", "pose_fiable", "pista_medida", "fisica_evento", "lado_valido"):
+            serie.append({**otro, campo: "False"})
+        serie.append({k: v for k, v in otro.items() if k != "fisica_evento"})
+        with patch.object(I, "leer_csv", return_value=[escala]):
+            def consulta():
+                return I.eventos(Path("demo"), {"eventos": {"resultado": "ok"}}, 30, [10], serie)
+
+            filas, controles = consulta()
+            self.assertEqual([f["ultimo_gesto_pies"] for f in filas], ["marcha", None])
+            # Tres movimientos fiables en el clip, solo uno en el plano y antes de la luz.
+            self.assertEqual(controles["eventos_publicables"], 3)
+            filas, _ = I.eventos(Path("demo"), {"eventos": {"resultado": "ok"}}, None, [10], serie)
+            self.assertTrue(all(f["ultimo_gesto_pies"] is None for f in filas))
+            escala["pasa_transv"] = "False"
+            filas, controles = consulta()
+            self.assertTrue(all(f["ultimo_gesto_pies"] is None for f in filas))
+            self.assertEqual(controles["eventos_publicables"], 0)
+
+    def test_pose_para_el_visor_omite_articulaciones_debiles_y_poses_rellenadas(self):
+        pose = {"W": 100, "H": 80, "KP": np.ones((3, 2, 43, 2)), "SC": np.ones((3, 2, 43))}
+        observado = np.array([[True, False], [True, True], [False, True]])
+        pose["SC"][0, 0, 21] = .2
+        pose["KP"][2, 1, 5, 0] = np.nan
+        a, b = I.pose_visor(pose, [0, 2], observado)["frames"]
+        ausente = [None] * 3
+        self.assertEqual(a[0][0], [1, 1, 1])
+        self.assertEqual(a[0][4], ausente)
+        self.assertEqual(a[1], [ausente] * 12)
+        self.assertEqual(b[0], [ausente] * 12)
+        self.assertEqual(b[1][0], ausente)
+
+    def test_marcador_anterior_excluye_relevos_dobles_y_lecturas_imposibles(self):
+        man = pd.DataFrame({
+            "clip_id": list("abcdefgh"), "torneo": "paris", "event_type": ["team"] + ["individual"] * 7,
+            "fotl_name": "A", "fotr_name": "B", "initiated": "", "strip_location": "",
+            "left_score": pd.array([10, 15, 8, 5, 0, 145, None, 4], dtype="Int64"),
+            "right_score": [9, 14, 7, 6, 1, 7, 2, 3],
+            "touch": ["left", "left", "right", "left", "left", "left", "right", "double"],
+        })
+        perfiles, _ = I.perfiles(I.lados(man))
+        self.assertEqual(perfiles.n_empate.tolist(), [1, 1])
+        self.assertEqual(perfiles.puntos_empate.tolist(), [1, 0])
+        self.assertEqual(perfiles.n_ventaja.tolist(), [1, 1])
+        self.assertEqual(perfiles.puntos_ventaja.tolist(), [0, 0])
+        self.assertEqual(perfiles.puntos_desventaja.tolist(), [1, 1])
+
     def test_lee_modelo_v1_con_tasas_y_sin_aceptados(self):
         tasas = {"n": 441, "acierto": 293 / 441, "aceptados": 108, "acierto_aceptados": 84 / 108}
         cuentas = {"n": 441, "aciertos": 293, "aceptados": 108, "aciertos_aceptados": 84}
