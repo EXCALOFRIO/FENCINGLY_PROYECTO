@@ -88,16 +88,20 @@ def trayectoria(d, instantes, incluir_muestras=True):
         # En salidas antiguas el apoyo de una pose rellenada podía parecer medido.
         medido = observado & np.isin(apoyo, (0, 3)) & calibrada[:, None]
         estado[(estado == 0) & ~medido] = -1
-        estado[~np.isfinite(metros) | ~calibrada[:, None]] = -1
+        estado[~np.isfinite(metros) | ~mask[:, None]] = -1
+        # El relleno entre dos mediciones del mismo plano no usa la homografía del hueco.
+        estado[scouting_v2.rellenos_sin_anclas(estado, mask, cambios)] = -1
         metros[estado == -1] = np.nan
     dobles = (estado == 0).all(1)
+    interpoladas = (estado >= 0).all(1) & ~dobles
     sep = metros[dobles, 1] - metros[dobles, 0]
     resumen = {
         "fps": fps, "cuadros": t, "utiles": int(mask.sum()),
         "poses_observadas": int(observado.all(1).sum()),
         "pista_medida": int(dobles.sum()),
         "separacion_m": numero(np.median(sep)) if len(sep) else None,
-        "pista_interpolada": int(((estado >= 0).all(1) & ~dobles).sum()),
+        "pista_interpolada": int(interpoladas.sum()),
+        "pista_interpolada_sin_homografia": int((interpoladas & ~calibrada).sum()),
         "con_homografia": int(calibrada.sum()), "cortes": cortes,
     }
     if not incluir_muestras:
@@ -224,6 +228,7 @@ def campana(raiz, man, predictor, limite, filtro):
                             "fraccion_observada": r["fraccion_observada"],
                             "fraccion_manos": r["fraccion_manos"], "cuadros_utiles": r["utiles"],
                             "pista_interpolada": r["pista_interpolada"], "con_homografia": r["con_homografia"],
+                            "pista_interpolada_sin_homografia": r["pista_interpolada_sin_homografia"],
                             "objetivo": r["estimacion"]["objetivo"],
                             "poses_observadas": r["poses_observadas"], "pista_medida": r["pista_medida"],
                             "separacion_m": r["separacion_m"] if r["escala_publicable"] else None,

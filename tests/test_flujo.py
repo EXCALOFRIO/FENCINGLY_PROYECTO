@@ -246,6 +246,30 @@ class Planos(unittest.TestCase):
 
 
 class Informe(unittest.TestCase):
+    def test_hueco_de_calibracion_con_dos_anclas_medidas_del_mismo_plano(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "prueba"
+            d.mkdir()
+            C.escribe_json(d / "estado.json", dict(clip=d.name, version=C.VERSION,
+                           etapas={"pista": {"archivos": {"scout": "presente"}}}))
+            origen = np.zeros((3, 2), np.int8)
+            np.savez(C.archivo(d, "poses"), fps=30, mask=np.ones(3, bool),
+                     B=np.zeros((3, 2, 4)), pres=np.ones((3, 2), bool), tipo=origen,
+                     origen=origen, KP=np.ones((3, 2, 43, 2)), SC=np.ones((3, 2, 43)), W=640, H=480)
+            np.savez(C.archivo(d, "scout"), fps=30, estado=[[0, 0], [1, 1], [0, 0]],
+                     x=[[-1.1, 1.1], [-1, 1], [-.9, .9]])
+            for corte in (False, True):
+                np.savez(C.archivo(d, "pista_h"), H=np.tile(np.eye(3), (3, 1, 1)),
+                         conf=[1., 0., 1.], min_conf=.35, apoyo_origen=origen,
+                         cortes=[True, False, corte])
+                clip = I.trayectoria(d, [1])
+                self.assertEqual(clip["con_homografia"], 2)
+                self.assertEqual(clip["pista_medida"], 2)
+                self.assertEqual(clip["pista_interpolada"], int(not corte))
+                self.assertEqual(clip["pista_interpolada_sin_homografia"], int(not corte))
+                self.assertFalse(clip["procedencia"][1][4])
+                self.assertEqual(clip["serie"][1][3:], [None, None, -1, -1] if corte else [-1, 1, 1, 1])
+
     def test_ultimo_gesto_requiere_controles_de_clip_y_de_evento_en_el_mismo_plano(self):
         escala = dict(publicable="True", s_utiles="2", pasa_dpies="True", pasa_transv="True",
                       pasa_fuera="True", fisica_completa="True")
