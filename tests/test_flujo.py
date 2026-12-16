@@ -29,11 +29,12 @@ class Recuperacion(unittest.TestCase):
         self.video = self.raiz / "prueba.mp4"
         self.video.write_bytes(b"video")
         self.args = SimpleNamespace(hasta="eventos", trabajo=self.raiz, descargar=False, conservar_videos=False)
+        self.preparar = patch.object(C, "preparar_video", return_value=self.video)
         for mock in (
             patch.multiple(R, TRABAJO=self.raiz, PISTA=self.raiz, DESCARGAS=self.raiz / "videos"),
             patch.object(R, "dispositivo", return_value="cpu"),
             patch.object(R, "video", return_value=str(self.video)),
-            patch.object(C, "preparar_video", return_value=self.video),
+            self.preparar,
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -117,6 +118,41 @@ class Recuperacion(unittest.TestCase):
             self.assertEqual(self.corre(), "procesados")
         self.assertFalse(temporal.exists())
         self.assertEqual((self.args.trabajo / "videos" / temporal.name).read_bytes(), b"video")
+
+    def test_descarga_truncada_no_se_publica_y_se_recupera_la_anterior(self):
+        temporal = self.raiz / "temporal" / f"{self.d.name}.mp4"
+        temporal.parent.mkdir()
+        destino = self.raiz / "videos" / temporal.name
+        self.args.descargar = self.args.conservar_videos = True
+        self.args.videos = None
+        self.preparar.stop()
+        descargas = iter((b"cortado", b"entero"))
+
+        def descargar(*args):
+            temporal.write_bytes(next(descargas))
+            return str(temporal), "bajado"
+
+        def extraer(etapa, clip, ctx):
+            if etapa == "pareja" and Path(ctx["video"]).read_bytes() == b"cortado":
+                raise OSError("Vídeo truncado, se leyeron 5 de 8 cuadros")
+            return self.simula(etapa, clip, ctx)
+
+        with (
+            patch.object(R, "DESCARGAS", temporal.parent),
+            patch.object(R, "video", side_effect=lambda clip: str(destino) if destino.exists() else None),
+            patch("lotes.legible", return_value=True),
+            patch("lotes.descarga", side_effect=descargar) as descarga,
+            patch.object(C, "ejecutar", side_effect=extraer),
+        ):
+            self.assertEqual(self.corre(), "errores")
+            self.assertFalse(destino.exists())
+            # Simula una campaña anterior que ya conservó el vídeo defectuoso.
+            destino.parent.mkdir(exist_ok=True)
+            destino.write_bytes(b"cortado")
+            self.assertEqual(self.corre(), "procesados")
+            self.assertEqual(self.corre(), "omitidos")
+            self.assertEqual(descarga.call_count, 2)
+        self.assertEqual(destino.read_bytes(), b"entero")
 
 
 class Planos(unittest.TestCase):

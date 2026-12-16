@@ -202,14 +202,14 @@ def seleccion(args):
         yield clip, df.at[clip, "torneo"], None
 
 
-def preparar_video(clip, torneo, propio, descargar):
+def preparar_video(clip, torneo, propio, descargar, original):
     import lotes
     RU.DESCARGAS.mkdir(parents=True, exist_ok=True)
     if propio:
         video = RU.DESCARGAS / f"{clip}.mp4"
         shutil.copyfile(propio, video)
     else:
-        video = RU.video(clip)
+        video = original
     if not video and descargar:
         for intento in range(3):
             video, motivo = lotes.descarga(clip, torneo, RU.DESCARGAS)
@@ -303,6 +303,15 @@ def limpiar_temporal(clip):
     (RU.DESCARGAS / f"{clip}.mp4").unlink(missing_ok=True)
 
 
+def conservar_video(video, destino, huella):
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    copia = destino.with_suffix(".mp4.part")
+    shutil.copyfile(video, copia)
+    if sha256(copia) != huella:
+        raise OSError("Copia incompleta del MP4")
+    copia.replace(destino)
+
+
 def procesar(d, torneo, propio, args):
     clip = d.name
     datos = leer(d)
@@ -311,8 +320,16 @@ def procesar(d, torneo, propio, args):
     try:
         inicio = completas(d, datos)
         original = propio or RU.video(clip)
+        destino = args.trabajo / "videos" / f"{clip}.mp4"
         if original and datos.get("sha256_video") != sha256(Path(original)):
             inicio = 0
+        elif (original and not propio and args.descargar and not args.videos
+              and Path(original) == destino and not inicio
+              and str(datos.get("error")).startswith("pareja · OSError: Vídeo truncado")):
+            # Una versión anterior conservaba la descarga antes de decodificarla.
+            # Apartar solo esa misma copia, nunca un original externo o sustituido.
+            destino.replace(destino.with_suffix(f".mp4.{datos['sha256_video']}.truncado"))
+            original = None
         if inicio >= fin:
             return "omitidos"
         # Un corte al escribir los eventos solo requiere los datos de las etapas previas.
@@ -320,18 +337,13 @@ def procesar(d, torneo, propio, args):
             video = None
             huella = datos["sha256_video"]
         else:
-            video = preparar_video(clip, torneo, propio, args.descargar)
+            video = preparar_video(clip, torneo, propio, args.descargar, original)
             huella = sha256(video)
-            if not propio and video.parent == RU.DESCARGAS and args.conservar_videos:
-                destino = args.trabajo / "videos" / video.name
-                destino.parent.mkdir(parents=True, exist_ok=True)
-                copia = destino.with_suffix(".mp4.part")
-                shutil.copyfile(video, copia)
-                if sha256(copia) != huella:
-                    raise OSError("Copia incompleta del MP4")
-                copia.replace(destino)
         if datos.get("sha256_video") != huella:
             inicio = 0
+        guardar = video is not None and not propio and video.parent == RU.DESCARGAS and args.conservar_videos
+        if guardar and inicio:
+            conservar_video(video, destino, huella)
         anteriores = {k: datos["etapas"][k] for k in ETAPAS[:inicio]}
         datos = {"clip": clip, "version": VERSION, "torneo": torneo, "sha256_video": huella,
                  "fuente": "propio" if propio else "catalogo", "etapas": anteriores}
@@ -347,6 +359,8 @@ def procesar(d, torneo, propio, args):
             print(f"{clip} · {etapa}", flush=True)
             t = time.monotonic()
             resultado, claves = ejecutar(etapa, clip, ctx)
+            if guardar and etapa == "pareja":
+                conservar_video(video, destino, huella)
             datos["etapas"][etapa] = {
                 "archivos": publicar(d, claves), "resultado": resultado,
                 "revision": REVISION.get(etapa, 1),
