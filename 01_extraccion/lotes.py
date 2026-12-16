@@ -98,7 +98,7 @@ informe: dos listas es como aparecieron los dos directorios de `det_`."""
 
 
 DEPENDE = {1: (), 4: (1,), 7: (1, 4), 9: (), 10: (1, 4, 7), 11: (1, 4, 9)}
-NECESITAN_VIDEO = (1, 7, 9, 11)
+NECESITAN_VIDEO = (1, 4, 7, 9, 11)
 """Las etapas que leen el mp4. La 7 tambien: la pista sale de los fotogramas."""
 """QUE ETAPA NECESITA QUE OTRA HAYA CORRIDO ANTES.
 

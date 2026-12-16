@@ -1,0 +1,317 @@
+"""Extracción por clip con etapas reanudables y resultados privados en disco o Drive."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import shutil
+import sys
+import time
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from filelock import FileLock, Timeout
+
+import rutas as RU
+
+DEMO = ("AcrobaticTightAfricanhornbill", "AbandonedBigheartedAmericancicada",
+        "BabyishIdioticCockerspaniel")
+VERSION = 1
+# Las únicas salidas opcionales corresponden a mediciones que pueden faltar legítimamente.
+SALIDAS = {
+    "pareja": ("revision", "detx"),
+    "poses": ("poses",),
+    "luces": ("lights", "movimiento"),
+    "pista": ("zona", "pista_h", "scout"),
+    "eventos": ("posicion_clip", "serie_eventos", "eventos"),
+}
+ETAPAS = tuple(SALIDAS)
+NPZ = {"revision", "detx", "poses", "pista_h", "scout", "movimiento"}
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for bloque in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(bloque)
+    return h.hexdigest()
+
+
+def escribe_json(p, datos):
+    p.parent.mkdir(exist_ok=True, parents=True)
+    temporal = p.with_name(p.name + ".part")
+    with temporal.open("w", encoding="utf-8") as f:
+        json.dump(datos, f, ensure_ascii=False, allow_nan=False, indent=2)
+        f.write("\n")
+    temporal.replace(p)
+
+
+def carpeta(raiz, clip):
+    if not clip or clip in (".", "..") or any(c in clip for c in "/\\:\0"):
+        raise ValueError("Identificador de clip inválido")
+    # Evitar directorios planos con cientos de miles de entradas en Drive.
+    return raiz / "clips" / hashlib.sha256(clip.encode()).hexdigest()[:2] / clip
+
+
+def archivo(d, clave):
+    ext = "npz" if clave in NPZ else "csv"
+    return d / f"{clave}_{d.name}.{ext}"
+
+
+def local(clip, clave):
+    base = RU.PISTA if clave in SALIDAS["eventos"] else RU.TRABAJO
+    return base / archivo(Path(clip), clave).name
+
+
+def leer(d):
+    try:
+        datos = json.loads((d / "estado.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    if (not isinstance(datos, dict) or datos.get("version") != VERSION
+            or datos.get("clip") != d.name or not isinstance(datos.get("etapas"), dict)):
+        return {}
+    return datos
+
+
+def integro(d, etapa, info, verificar=True):
+    if not isinstance(info, dict) or not isinstance(info.get("archivos"), dict):
+        return False
+    salidas = info["archivos"]
+    esperadas = set(SALIDAS[etapa])
+    if etapa == "eventos" and info.get("resultado") == "sin_eventos":
+        return not salidas
+    if etapa == "pista" and info.get("resultado") == "sin_calibracion":
+        esperadas = {"zona"}
+    if set(salidas) != esperadas:
+        return False
+    for clave, huella in salidas.items():
+        p = archivo(d, clave)
+        if not p.is_file() or p.stat().st_size == 0 or (verificar and sha256(p) != huella):
+            return False
+    return True
+
+
+def completas(d, datos, verificar=True):
+    """Solo se puede continuar desde un prefijo completo con todos sus artefactos."""
+    for i, etapa in enumerate(ETAPAS):
+        if not integro(d, etapa, datos.get("etapas", {}).get(etapa), verificar):
+            return i
+    return len(ETAPAS)
+
+
+def directorios(raiz):
+    yield from sorted(p.parent for p in (raiz / "clips").glob("*/*/estado.json"))
+
+
+def estado(raiz, verificar=False):
+    cuenta = Counter()
+    for d in directorios(raiz):
+        datos = leer(d)
+        n = completas(d, datos, verificar)
+        if not datos or n < len(datos["etapas"]):
+            cuenta["dañados"] += 1
+            print(d.name, "requiere repetir desde", ETAPAS[n] if n < len(ETAPAS) else "inicio")
+        elif datos.get("error"):
+            cuenta["errores"] += 1
+            print(d.name, datos["error"])
+        elif n == len(ETAPAS):
+            cuenta["completos"] += 1
+        else:
+            cuenta["pendientes"] += 1
+    print("Clips:", sum(cuenta.values()), dict(cuenta))
+    return int(cuenta["errores"] + cuenta["dañados"] > 0)
+
+
+def seleccion(args):
+    if args.video:
+        p = args.video.expanduser().resolve()
+        if not p.is_file() or p.suffix.lower() != ".mp4":
+            raise SystemExit("Se necesita un archivo MP4 local")
+        # Un MP4 del usuario nunca hereda las etiquetas de un homónimo del catálogo.
+        yield "local-" + sha256(p)[:24], None, p
+        return
+
+    import catalogo
+    df = catalogo.manifiesto()
+    df = df.loc[(df.weapon == "foil") & (df.status == "valid")].set_index("clip_id")
+    if args.clips or args.conjunto == "demo":
+        ids = list(dict.fromkeys(args.clips or DEMO))
+        faltan = [c for c in ids if c not in df.index]
+        if faltan:
+            raise SystemExit(f"Fuera del catálogo válido de florete: {faltan[:5]}")
+    else:
+        if args.conjunto == "anotados":
+            df = df.loc[df.initiated != ""]
+        ids = sorted(df.index)
+        random.Random(20260922).shuffle(ids)
+    for clip in ids:
+        yield clip, df.at[clip, "torneo"], None
+
+
+def preparar_video(clip, torneo, propio, descargar):
+    import lotes
+    RU.DESCARGAS.mkdir(parents=True, exist_ok=True)
+    if propio:
+        video = RU.DESCARGAS / f"{clip}.mp4"
+        shutil.copyfile(propio, video)
+    else:
+        video = RU.video(clip)
+    if not video and descargar:
+        for intento in range(3):
+            video, motivo = lotes.descarga(clip, torneo, RU.DESCARGAS)
+            if video and lotes.legible(video):
+                break
+            if video:
+                Path(video).unlink(missing_ok=True)
+                video, motivo = None, "MP4 ilegible"
+            if "404" in motivo or intento == 2:
+                raise OSError(motivo)
+            time.sleep(2 ** intento)
+    if not video:
+        raise FileNotFoundError(f"Falta {clip}.mp4. Usa --videos o --descargar")
+    if not lotes.legible(video):
+        raise OSError("El archivo MP4 local es ilegible")
+    return Path(video)
+
+
+@lru_cache(maxsize=1)
+def detectores():
+    import video_revision
+    return video_revision.carga_detectores()
+
+
+@lru_cache(maxsize=1)
+def pose():
+    import video_revision
+    return video_revision.carga_pose()
+
+
+def ejecutar(etapa, clip, ctx):
+    if etapa == "pareja":
+        import extrae_pareja
+        import video_revision
+        yolo, redeteccion = detectores()
+        video_revision._fase1_uno(clip, yolo, extrae_pareja, {clip: ctx["video"]}, redeteccion)
+        with np.load(local(clip, "revision")) as z:
+            fps = float(z["fps"])
+            if not np.isfinite(fps) or fps <= 0 or int(z["T"]) < 1:
+                raise ValueError("Vídeo sin cadencia o cuadros válidos")
+    elif etapa == "poses":
+        import torch
+        import video_revision
+        video_revision._fase2_uno(clip, *pose(), torch, False, ruta_video=ctx["video"])
+    elif etapa == "luces":
+        import pipeline
+        import evidencia_florete
+        pipeline._luces(clip, ctx)
+        evidencia_florete.extraer(ctx["video"], local(clip, "poses"), local(clip, "lights"),
+                                  local(clip, "movimiento"))
+    elif etapa == "pista":
+        import zona_tocado
+        import scouting_v2
+        zona_tocado.corre(clip, ctx)
+        if not local(clip, "pista_h").is_file():
+            return "sin_calibracion", ("zona",)
+        scouting_v2.corre(clip)
+    elif etapa == "eventos":
+        import grafica_pista
+        if grafica_pista.procesa(clip, con_figura=False) is None:
+            return "sin_eventos", ()
+    return "ok", SALIDAS[etapa]
+
+
+def publicar(d, claves):
+    huellas = {}
+    for clave in claves:
+        origen = local(d.name, clave)
+        if not origen.stat().st_size:
+            raise ValueError(f"{clave} sin datos")
+        p = archivo(d, clave)
+        tmp = p.with_name(p.name + ".part")
+        shutil.copyfile(origen, tmp)
+        huellas[clave] = sha256(origen)
+        if sha256(tmp) != huellas[clave]:
+            raise OSError(f"Copia incompleta de {clave}")
+        tmp.replace(p)
+    return huellas
+
+
+def limpiar_temporal(clip):
+    # Exclusivamente el temporal aislado que creó la CLI. Los originales viven fuera.
+    for claves in SALIDAS.values():
+        for clave in claves:
+            local(clip, clave).unlink(missing_ok=True)
+    (RU.TRABAJO / f"det_{clip}.pkl").unlink(missing_ok=True)
+    (RU.DESCARGAS / f"{clip}.mp4").unlink(missing_ok=True)
+
+
+def procesar(d, torneo, propio, args):
+    clip = d.name
+    datos = leer(d)
+    inicio = completas(d, datos)
+    fin = ETAPAS.index(args.hasta) + 1
+    original = propio or RU.video(clip)
+    if original and datos.get("sha256_video") != sha256(Path(original)):
+        inicio = 0
+    if inicio >= fin:
+        return "omitidos"
+
+    etapa = "video"
+    try:
+        video = preparar_video(clip, torneo, propio, args.descargar)
+        huella = sha256(video)
+        if datos.get("sha256_video") != huella:
+            inicio = 0
+        anteriores = {k: datos["etapas"][k] for k in ETAPAS[:inicio]}
+        datos = {"clip": clip, "version": VERSION, "torneo": torneo, "sha256_video": huella,
+                 "fuente": "propio" if propio else "catalogo", "etapas": anteriores}
+        escribe_json(d / "estado.json", datos)
+        for info in anteriores.values():
+            for clave in info["archivos"]:
+                shutil.copyfile(archivo(d, clave), local(clip, clave))
+        ctx = {"video": str(video), "torneo": torneo}
+        for etapa in ETAPAS[inicio:fin]:
+            if (args.trabajo / "PARAR").exists():
+                return "pausados"
+            print(f"{clip} · {etapa}", flush=True)
+            t = time.monotonic()
+            resultado, claves = ejecutar(etapa, clip, ctx)
+            datos["etapas"][etapa] = {
+                "archivos": publicar(d, claves), "resultado": resultado,
+                "segundos": round(time.monotonic() - t, 2), "device": RU.dispositivo(),
+            }
+            escribe_json(d / "estado.json", datos)
+        return "procesados"
+    except Exception as exc:
+        if not datos:
+            datos = {"clip": clip, "version": VERSION, "etapas": {}}
+        datos["error"] = f"{etapa} · {type(exc).__name__}: {str(exc)[:240]}"
+        escribe_json(d / "estado.json", datos)
+        print(clip, datos["error"], file=sys.stderr, flush=True)
+        return "errores"
+    finally:
+        limpiar_temporal(clip)
+
+
+def extraer(args):
+    RU.PISTA.mkdir(exist_ok=True, parents=True)
+    cuenta = Counter()
+    for clip, torneo, propio in seleccion(args):
+        if (args.trabajo / "PARAR").exists():
+            print("Pausa solicitada. Quita PARAR para continuar.")
+            break
+        if args.max_nuevos and cuenta["procesados"] + cuenta["errores"] >= args.max_nuevos:
+            break
+        d = carpeta(args.trabajo, clip)
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            with FileLock(str(d / "sesion.lock"), timeout=0):
+                cuenta[procesar(d, torneo, propio, args)] += 1
+        except Timeout:
+            cuenta["en_otro_proceso"] += 1
+    print("Clips:", dict(cuenta), flush=True)
+    return int(cuenta["errores"] > 0)

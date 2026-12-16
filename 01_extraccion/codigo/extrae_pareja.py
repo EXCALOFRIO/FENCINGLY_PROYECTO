@@ -137,8 +137,9 @@ def detecta_clip(yolo, cap, cv2, extra=None) -> tuple:
         if not trozo:
             break
         frames.extend(trozo)
-        rs = yolo.predict(trozo, imgsz=IMGSZ_YOLO, conf=CONF_YOLO, verbose=False, device=0,
-                          quantize=16 if YOLO_HALF else 32)
+        cpu = yolo.device.type == "cpu"
+        rs = yolo.predict(trozo, imgsz=IMGSZ_YOLO, conf=CONF_YOLO, verbose=False,
+                          device="cpu" if cpu else 0, quantize=16 if YOLO_HALF and not cpu else 32)
         """`quantize` y no `half` (2026-10-09): ultralytics 8.4 da `half` por obsoleto y escribe
         un WARNING por cada llamada, ~40 por clip, millones de lineas en `gpu*.log` en el florete.
         Medido en 64 cuadros: cajas y puntos IDENTICOS bit a bit a `half=True`."""
