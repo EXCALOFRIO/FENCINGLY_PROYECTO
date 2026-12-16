@@ -388,11 +388,16 @@ def pendientes(args):
         if (args.trabajo / "PARAR").exists():
             print("Pausa solicitada. Quita PARAR para continuar.")
             return
-        if args.max_nuevos and leer(carpeta(args.trabajo, item[0])).get("error"):
-            fallidos.append(item)
-        else:
-            yield item
-    yield from fallidos
+        if args.max_nuevos:
+            d = carpeta(args.trabajo, item[0])
+            if leer(d).get("error"):
+                # Cada intento publica un estado nuevo. Reintentar primero el más antiguo
+                # evita que los mismos errores consuman siempre el cupo de la sesión.
+                fallidos.append(((d / "estado.json").stat().st_mtime_ns, item))
+                continue
+        yield item
+    for _, item in sorted(fallidos, key=lambda fallo: fallo[0]):
+        yield item
 
 
 def extraer(args):

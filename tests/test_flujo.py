@@ -1,6 +1,7 @@
 """Regresiones pequeñas, sin red ni pesos externos. Ejecutar con unittest discover -s tests."""
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,6 +84,26 @@ class Recuperacion(unittest.TestCase):
         (self.raiz / "PARAR").touch()
         self.assertEqual(self.corre(), "pausados")
         self.assertEqual(C.completas(self.d, C.leer(self.d)), 1)
+
+    def test_cupo_de_uno_vuelve_al_fallo_mas_antiguo(self):
+        self.args.max_nuevos = 1
+        self.args.modelo = None
+        seleccion = [(clip, None, None) for clip in ("primero", "segundo")]
+        for fecha, (clip, _, _) in enumerate(seleccion, 1):
+            p = C.carpeta(self.raiz, clip) / "estado.json"
+            C.escribe_json(p, dict(version=C.VERSION, clip=clip, error="fallo previo", etapas={}))
+            os.utime(p, (fecha, fecha))
+
+        def procesar(etapa, clip, ctx):
+            if clip == "primero":
+                raise OSError("sigue roto")
+            return self.simula(etapa, clip, ctx)
+
+        with patch.object(C, "seleccion", return_value=seleccion), patch.object(C, "ejecutar", side_effect=procesar):
+            self.assertEqual(C.extraer(self.args), 1)
+            self.assertEqual(C.extraer(self.args), 0)
+        d = C.carpeta(self.raiz, "segundo")
+        self.assertEqual(C.completas(d, C.leer(d)), len(C.ETAPAS))
 
     def test_nueva_calibracion_reutiliza_hasta_luces(self):
         with patch.object(C, "ejecutar", side_effect=self.simula) as etapas:
